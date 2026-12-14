@@ -69,6 +69,19 @@ if(PROMETHEVS_ENABLE_TOKENIZERS_CPP)
     target_link_libraries(promethevs_tokenizer PUBLIC tokenizers_cpp)
 endif()
 
+
+add_library(promethevs_runtime STATIC
+    src/runtime/scf_corrector.cpp
+    src/runtime/lane_scheduler.cpp
+    src/runtime/state_store.cpp
+)
+target_link_libraries(promethevs_runtime PUBLIC promethevs_model promethevs_tokenizer)
+
+add_library(promethevs_server_lib STATIC
+    src/server/http_server.cpp
+)
+target_link_libraries(promethevs_server_lib PUBLIC promethevs_formats Threads::Threads)
+
 enable_testing()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/b2pack.cpp")
@@ -126,4 +139,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tokenizer_parity.cpp")
     add_executable(test_tokenizer_parity tests/test_tokenizer_parity.cpp)
     target_link_libraries(test_tokenizer_parity PRIVATE promethevs_tokenizer)
     add_test(NAME test_tokenizer_parity COMMAND test_tokenizer_parity)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/main.cpp")
+    add_executable(promethevs-server src/server/main.cpp)
+    target_link_libraries(promethevs-server PRIVATE promethevs_server_lib promethevs_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_scf_corrector.cpp")
+    add_executable(test_scf_corrector tests/test_scf_corrector.cpp)
+    target_link_libraries(test_scf_corrector PRIVATE promethevs_runtime)
+    add_test(NAME test_scf_corrector COMMAND test_scf_corrector)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_http_server.cpp")
+    add_executable(test_http_server tests/test_http_server.cpp)
+    target_link_libraries(test_http_server PRIVATE promethevs_server_lib)
+    add_test(NAME test_http_server COMMAND test_http_server)
 endif()
