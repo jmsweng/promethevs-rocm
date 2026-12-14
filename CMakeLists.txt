@@ -47,6 +47,28 @@ if(PROMETHEVS_ENABLE_HIP)
     target_link_libraries(promethevs_compute PUBLIC hip::host)
 endif()
 
+
+add_library(promethevs_model STATIC
+    src/model/deepseek_v41.cpp
+)
+target_link_libraries(promethevs_model PUBLIC promethevs_compute promethevs_storage)
+
+add_library(promethevs_tokenizer STATIC
+    src/tokenizer/hf_tokenizer.cpp
+)
+target_link_libraries(promethevs_tokenizer PUBLIC promethevs_formats)
+if(PROMETHEVS_ENABLE_TOKENIZERS_CPP)
+    include(FetchContent)
+    FetchContent_Declare(
+        tokenizers_cpp
+        GIT_REPOSITORY https://github.com/mlc-ai/tokenizers-cpp.git
+        GIT_TAG main
+    )
+    FetchContent_MakeAvailable(tokenizers_cpp)
+    target_compile_definitions(promethevs_tokenizer PUBLIC PROMETHEVS_HAS_TOKENIZERS_CPP=1)
+    target_link_libraries(promethevs_tokenizer PUBLIC tokenizers_cpp)
+endif()
+
 enable_testing()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/b2pack.cpp")
@@ -92,4 +114,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernels_parity.cpp")
     add_executable(test_kernels_parity tests/test_kernels_parity.cpp)
     target_link_libraries(test_kernels_parity PRIVATE promethevs_compute)
     add_test(NAME test_kernels_parity COMMAND test_kernels_parity)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_model_tiny_parity.cpp")
+    add_executable(test_model_tiny_parity tests/test_model_tiny_parity.cpp)
+    target_link_libraries(test_model_tiny_parity PRIVATE promethevs_model)
+    add_test(NAME test_model_tiny_parity COMMAND test_model_tiny_parity)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tokenizer_parity.cpp")
+    add_executable(test_tokenizer_parity tests/test_tokenizer_parity.cpp)
+    target_link_libraries(test_tokenizer_parity PRIVATE promethevs_tokenizer)
+    add_test(NAME test_tokenizer_parity COMMAND test_tokenizer_parity)
 endif()
