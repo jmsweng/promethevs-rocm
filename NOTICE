@@ -1,0 +1,10 @@
+Promethevs-ROCm
+A clean-room Linux + AMD ROCm/HIP implementation of Compress-then-Correct MoE decoding.
+
+Binary store formats (b2v1, plv1) and architectural inspiration are based on:
+  PROMETHEVS (https://github.com/Magnvs7/Promethevs)
+  Copyright (c) 2026 Ryan Flavell, MAGNVS Ltd
+  Licensed under the Apache License, Version 2.0.
+
+DeepSeek-V4.1 model architecture, encoding.py, and tokenizer specifications:
+  Copyright (c) DeepSeek-AI (MIT License).
