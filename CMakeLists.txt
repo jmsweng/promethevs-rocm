@@ -12,6 +12,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(DetectROCm)
 
 find_package(OpenMP)
+find_package(Threads REQUIRED)
 
 add_library(promethevs_formats INTERFACE)
 target_include_directories(promethevs_formats INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -20,6 +21,30 @@ target_compile_options(promethevs_formats INTERFACE
 )
 if(OpenMP_CXX_FOUND)
     target_link_libraries(promethevs_formats INTERFACE OpenMP::OpenMP_CXX)
+endif()
+
+add_library(promethevs_storage STATIC
+    src/storage/uring_io.cpp
+    src/storage/expert_cache.cpp
+)
+target_link_libraries(promethevs_storage PUBLIC promethevs_formats Threads::Threads)
+
+set(COMPUTE_SOURCES
+    src/gpu/cpu_ref_backend.cpp
+)
+if(PROMETHEVS_ENABLE_HIP)
+    list(APPEND COMPUTE_SOURCES
+        src/gpu/hip_kernels.hip
+        src/gpu/hip_backend.cpp
+    )
+    set_source_files_properties(src/gpu/hip_kernels.hip src/gpu/hip_backend.cpp PROPERTIES LANGUAGE HIP)
+endif()
+
+add_library(promethevs_compute STATIC ${COMPUTE_SOURCES})
+target_link_libraries(promethevs_compute PUBLIC promethevs_formats Threads::Threads)
+if(PROMETHEVS_ENABLE_HIP)
+    target_compile_definitions(promethevs_compute PUBLIC PROMETHEVS_HAS_HIP=1)
+    target_link_libraries(promethevs_compute PUBLIC hip::host)
 endif()
 
 enable_testing()
@@ -55,4 +80,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loaders.cpp")
     add_executable(test_loaders tests/test_loaders.cpp)
     target_link_libraries(test_loaders PRIVATE promethevs_formats)
     add_test(NAME test_loaders COMMAND test_loaders)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_uring_cache.cpp")
+    add_executable(test_uring_cache tests/test_uring_cache.cpp)
+    target_link_libraries(test_uring_cache PRIVATE promethevs_storage)
+    add_test(NAME test_uring_cache COMMAND test_uring_cache)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernels_parity.cpp")
+    add_executable(test_kernels_parity tests/test_kernels_parity.cpp)
+    target_link_libraries(test_kernels_parity PRIVATE promethevs_compute)
+    add_test(NAME test_kernels_parity COMMAND test_kernels_parity)
 endif()

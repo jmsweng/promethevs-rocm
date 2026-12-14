@@ -1,0 +1,318 @@
+#include "storage/expert_cache.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+
+namespace promethevs::storage {
+
+namespace {
+
+inline size_t align_up_4k(size_t n) {
+    if (n == 0) return UringReader::kAlign;
+    return (n + UringReader::kAlign - 1) & ~(UringReader::kAlign - 1);
+}
+
+}  // namespace
+
+ExpertCache::ExpertCache(size_t capacity_bytes,
+                         UringReader* reader,
+                         uint32_t max_substitutes,
+                         uint64_t decay_interval)
+    : capacity_bytes_(capacity_bytes),
+      reader_(reader),
+      max_substitutes_(max_substitutes),
+      decay_interval_(std::max<uint64_t>(1, decay_interval)) {}
+
+ExpertCache::~ExpertCache() {
+    warm_cancel();
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& [k, entry] : entries_) {
+        if (entry && entry->data != nullptr) {
+            std::free(entry->data);
+            entry->data = nullptr;
+        }
+    }
+    entries_.clear();
+    used_bytes_ = 0;
+}
+
+void ExpertCache::register_location(uint16_t layer, uint16_t expert,
+                                    int fd, uint64_t offset, size_t bytes,
+                                    bool is_b2, uint64_t expected_hash) {
+    std::lock_guard<std::mutex> lk(mu_);
+    locations_[make_key(layer, expert)] = Location{fd, offset, bytes, is_b2, expected_hash};
+}
+
+void ExpertCache::maybe_decay_locked() {
+    ++access_count_;
+    if (access_count_ % decay_interval_ == 0) {
+        for (auto& [k, entry] : entries_) {
+            entry->dc32_score >>= 1;
+        }
+    }
+}
+
+void ExpertCache::evict_for_locked(size_t needed_bytes) {
+    while (used_bytes_ + needed_bytes > capacity_bytes_ && !entries_.empty()) {
+        uint32_t victim_key = 0;
+        uint32_t min_score = std::numeric_limits<uint32_t>::max();
+        bool found = false;
+
+        for (const auto& [k, entry] : entries_) {
+            if (entry->pin_count == 0) {
+                if (!found || entry->dc32_score < min_score) {
+                    min_score = entry->dc32_score;
+                    victim_key = k;
+                    found = true;
+                }
+            }
+        }
+
+        if (!found) {
+            // All resident entries are currently pinned.
+            break;
+        }
+
+        auto it = entries_.find(victim_key);
+        if (it != entries_.end()) {
+            used_bytes_ -= it->second->bytes;
+            if (it->second->data != nullptr) {
+                std::free(it->second->data);
+            }
+            entries_.erase(it);
+            ++stats_.evictions;
+        }
+    }
+}
+
+ExpertEntry* ExpertCache::find_substitute_locked(uint16_t layer,
+                                                 uint32_t exclude_key) const {
+    ExpertEntry* best = nullptr;
+    for (const auto& [k, entry] : entries_) {
+        if (k == exclude_key) continue;
+        if (key_layer(k) != layer) continue;
+        if (best == nullptr || entry->dc32_score > best->dc32_score) {
+            best = entry.get();
+        }
+    }
+    return best;
+}
+
+bool ExpertCache::load_key_as_leader(uint32_t key, const Location& loc,
+                                     uint32_t initial_pins, ExpertEntry*& out_entry) {
+    auto inf = std::make_shared<Inflight>();
+    inflight_[key] = inf;
+
+    mu_.unlock();
+
+    const size_t alloc_bytes = align_up_4k(loc.bytes);
+    auto* buf = static_cast<uint8_t*>(std::aligned_alloc(UringReader::kAlign, alloc_bytes));
+    bool ok = false;
+    if (buf != nullptr && reader_ != nullptr) {
+        ReadOp op{loc.fd, loc.offset, buf, loc.bytes, -1};
+        ok = reader_->read_batch(std::span<const ReadOp>(&op, 1));
+    }
+
+    mu_.lock();
+
+    if (ok) {
+        stats_.io_reads += 1;
+        stats_.bytes_read += loc.bytes;
+
+        evict_for_locked(loc.bytes);
+
+        auto entry = std::make_unique<ExpertEntry>();
+        entry->key = key;
+        entry->data = buf;
+        entry->bytes = loc.bytes;
+        entry->dc32_score = 1;
+        entry->pin_count = initial_pins;
+        entry->is_b2 = loc.is_b2;
+
+        auto git = gpu_slots_.find(key);
+        entry->gpu_slot = (git != gpu_slots_.end()) ? git->second : -1;
+
+        used_bytes_ += loc.bytes;
+        out_entry = entry.get();
+        entries_[key] = std::move(entry);
+
+        inf->ok = true;
+        inf->done = true;
+        inf->cv.notify_all();
+        inflight_.erase(key);
+        return true;
+    }
+
+    if (buf != nullptr) {
+        std::free(buf);
+    }
+    inf->ok = false;
+    inf->done = true;
+    inf->cv.notify_all();
+    inflight_.erase(key);
+    out_entry = nullptr;
+    return false;
+}
+
+AcquireResult ExpertCache::acquire(uint16_t layer, uint16_t expert,
+                                   int rank_in_topk, bool allow_substitute) {
+    const uint32_t key = make_key(layer, expert);
+    std::unique_lock<std::mutex> lk(mu_);
+
+    if (rank_in_topk == 0) {
+        layer_sub_counts_[layer] = 0;
+    }
+
+    maybe_decay_locked();
+
+    // 1. Cache hit?
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        if (it->second->dc32_score < std::numeric_limits<uint32_t>::max()) {
+            it->second->dc32_score += 1;
+        }
+        it->second->pin_count += 1;
+        stats_.hits += 1;
+        return {it->second.get(), true, false};
+    }
+
+    // 2. Keep-3 substitution for cold non-rank-0 experts when allowed.
+    if (allow_substitute && rank_in_topk > 0) {
+        uint32_t& sub_cnt = layer_sub_counts_[layer];
+        if (sub_cnt < max_substitutes_) {
+            if (ExpertEntry* sub = find_substitute_locked(layer, key)) {
+                sub->pin_count += 1;
+                if (sub->dc32_score < std::numeric_limits<uint32_t>::max()) {
+                    sub->dc32_score += 1;
+                }
+                sub_cnt += 1;
+                stats_.misses += 1;
+                stats_.substitutions += 1;
+                return {sub, false, true};
+            }
+        }
+    }
+
+    // 3. Single-flight coalescing if another thread is already loading this key.
+    if (auto iit = inflight_.find(key); iit != inflight_.end()) {
+        std::shared_ptr<Inflight> inf = iit->second;
+        stats_.coalesced_waits += 1;
+        stats_.misses += 1;
+        inf->cv.wait(lk, [&] { return inf->done; });
+        if (!inf->ok) {
+            return {nullptr, false, false};
+        }
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            return {nullptr, false, false};
+        }
+        it->second->pin_count += 1;
+        if (it->second->dc32_score < std::numeric_limits<uint32_t>::max()) {
+            it->second->dc32_score += 1;
+        }
+        return {it->second.get(), false, false};
+    }
+
+    // 4. Cold miss: we are the leader thread for this key.
+    stats_.misses += 1;
+    auto lit = locations_.find(key);
+    if (lit == locations_.end()) {
+        return {nullptr, false, false};
+    }
+    const Location loc = lit->second;
+
+    ExpertEntry* loaded = nullptr;
+    if (!load_key_as_leader(key, loc, /*initial_pins=*/1, loaded)) {
+        return {nullptr, false, false};
+    }
+    return {loaded, false, false};
+}
+
+void ExpertCache::release(const ExpertEntry* entry) {
+    if (entry == nullptr) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(entry->key);
+    if (it != entries_.end() && it->second.get() == entry) {
+        if (it->second->pin_count > 0) {
+            it->second->pin_count -= 1;
+        }
+    }
+}
+
+void ExpertCache::set_gpu_slot(uint16_t layer, uint16_t expert, int32_t slot) {
+    const uint32_t key = make_key(layer, expert);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0) {
+        gpu_slots_.erase(key);
+    } else {
+        gpu_slots_[key] = slot;
+    }
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        it->second->gpu_slot = slot;
+    }
+}
+
+int32_t ExpertCache::get_gpu_slot(uint16_t layer, uint16_t expert) const {
+    const uint32_t key = make_key(layer, expert);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = gpu_slots_.find(key);
+    return (it != gpu_slots_.end()) ? it->second : -1;
+}
+
+void ExpertCache::warm_from_list(std::vector<uint32_t> keys) {
+    warm_cancel();
+    warm_cancel_flag_.store(false, std::memory_order_release);
+    warm_thread_ = std::thread([this, keys = std::move(keys)]() {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (warm_cancel_flag_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                stats_.preload_cancelled += (keys.size() - i);
+                return;
+            }
+            const uint32_t key = keys[i];
+            std::unique_lock<std::mutex> lk(mu_);
+            if (entries_.find(key) != entries_.end() ||
+                inflight_.find(key) != inflight_.end()) {
+                continue;
+            }
+            auto lit = locations_.find(key);
+            if (lit == locations_.end()) {
+                continue;
+            }
+            const Location loc = lit->second;
+            ExpertEntry* loaded = nullptr;
+            if (load_key_as_leader(key, loc, /*initial_pins=*/0, loaded)) {
+                stats_.preload_loaded += 1;
+            }
+        }
+    });
+}
+
+void ExpertCache::warm_cancel() {
+    warm_cancel_flag_.store(true, std::memory_order_release);
+    if (warm_thread_.joinable()) {
+        warm_thread_.join();
+    }
+}
+
+CacheStats ExpertCache::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stats_;
+}
+
+size_t ExpertCache::resident_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+}
+
+size_t ExpertCache::used_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return used_bytes_;
+}
+
+bool ExpertCache::is_resident(uint16_t layer, uint16_t expert) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.find(make_key(layer, expert)) != entries_.end();
+}
+
+}  // namespace promethevs::storage

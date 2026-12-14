@@ -1,0 +1,785 @@
+#include "gpu/hip_arch.cuh"
+
+#include <hip/hip_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace promethevs::gpu::hip_kernels {
+
+using namespace promethevs::gpu::hip_detail;
+
+__constant__ int16_t d_b2_gv[2048][4];
+
+void upload_b2_gv_lut(const int16_t* gv_host, std::size_t bytes) {
+    HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(d_b2_gv), gv_host, bytes, 0, hipMemcpyHostToDevice));
+}
+
+// ---------------------------------------------------------------------------
+// 1. act_quant_fp8: 1 block of 32 threads per (m, kb) block.
+// ---------------------------------------------------------------------------
+__global__ void act_quant_fp8_kernel(const float* __restrict__ x, int M, int K,
+                                     uint8_t* __restrict__ q_out,
+                                     float* __restrict__ s_out) {
+    const int kb_cnt = K / 32;
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || b >= kb_cnt) return;
+
+    const int tid = threadIdx.x;
+    const float val = x[static_cast<std::size_t>(m) * K + b * 32 + tid];
+    float amax = fabsf(val);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down(amax, offset, 32);
+        amax = (other > amax) ? other : amax;
+    }
+    amax = __shfl(amax, 0, 32);
+    amax = (amax > 1e-4f) ? amax : 1e-4f;
+
+    const uint8_t sb = pow2_ceil_ue8m0_dev(amax, 1.0f / 448.0f);
+    const float s = e8m0_decode_dev(sb);
+    if (tid == 0) {
+        s_out[static_cast<std::size_t>(m) * kb_cnt + b] = s;
+    }
+    q_out[static_cast<std::size_t>(m) * K + b * 32 + tid] = e4m3_encode_dev(val / s);
+}
+
+// ---------------------------------------------------------------------------
+// 2. fp4_act_quant_inplace: block_size threads (16 or 32) per block.
+// ---------------------------------------------------------------------------
+__global__ void fp4_act_quant_inplace_kernel(float* __restrict__ x, int M, int K,
+                                             int block_size, bool e4m3_scale) {
+    const int nb = K / block_size;
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || b >= nb) return;
+
+    const int tid = threadIdx.x;
+    float* blk = x + static_cast<std::size_t>(m) * K + b * block_size;
+    const float val = (tid < block_size) ? blk[tid] : 0.0f;
+    float amax = fabsf(val);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down(amax, offset, 32);
+        amax = (other > amax) ? other : amax;
+    }
+    amax = __shfl(amax, 0, 32);
+
+    float s_half = 1.0f;
+    if (!e4m3_scale) {
+        constexpr float kE8M0Floor = 6.0f * 1.1754943508222875e-38f;
+        amax = (amax > kE8M0Floor) ? amax : kE8M0Floor;
+        const uint8_t sb = pow2_ceil_ue8m0_dev(amax, 1.0f / 12.0f);
+        s_half = e8m0_decode_dev(sb);
+    } else {
+        constexpr float kE4M3Floor = 6.0f * 0.001953125f;
+        amax = (amax > kE4M3Floor) ? amax : kE4M3Floor;
+        const uint8_t sb = e4m3_encode_dev(amax / 6.0f);
+        const float s_full = fmaxf(e4m3_decode_dev(sb), 0.001953125f);
+        s_half = 0.5f * s_full;
+    }
+    if (tid < block_size) {
+        blk[tid] = ties_to_even_e2m1_round_dev(val / s_half) * s_half;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. linear_fp8: strict K-block order, batch-invariant decode kernel.
+//    Grid: (N, M), Block: 32 threads.
+// ---------------------------------------------------------------------------
+__global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
+                                  const float* __restrict__ a_s,
+                                  const uint8_t* __restrict__ w_q,
+                                  const float* __restrict__ w_s,
+                                  int M, int N, int K,
+                                  float* __restrict__ out) {
+    const int n = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || n >= N) return;
+
+    const int tid = threadIdx.x;
+    const int kb_cnt = K / 32;
+    const uint8_t* am = a_q + static_cast<std::size_t>(m) * K;
+    const float* asm_ = a_s + static_cast<std::size_t>(m) * kb_cnt;
+    const uint8_t* wn = w_q + static_cast<std::size_t>(n) * K;
+    const float* wsn = w_s + static_cast<std::size_t>(n / 32) * kb_cnt;
+
+    double acc = 0.0;
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        const int k_idx = kb * 32 + tid;
+        double p = static_cast<double>(e4m3_decode_dev(am[k_idx])) *
+                   static_cast<double>(e4m3_decode_dev(wn[k_idx]));
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (tid == 0) {
+            acc += p * static_cast<double>(asm_[kb]) * static_cast<double>(wsn[kb]);
+        }
+    }
+    if (tid == 0) {
+        out[static_cast<std::size_t>(m) * N + n] = static_cast<float>(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. linear_fp8_wmma: gfx1201 native 16x16x16 FP8 WMMA prefill kernel.
+// ---------------------------------------------------------------------------
+typedef int v2i __attribute__((ext_vector_type(2)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+
+__global__ void linear_fp8_wmma_kernel(const uint8_t* __restrict__ a_q,
+                                       const float* __restrict__ a_s,
+                                       const uint8_t* __restrict__ w_q,
+                                       const float* __restrict__ w_s,
+                                       int M, int N, int K,
+                                       float* __restrict__ out) {
+    const int n_base = blockIdx.x * 16;
+    const int m_base = blockIdx.y * 16;
+    const int l = threadIdx.x;
+    const int kb_cnt = K / 32;
+
+    const int row_a = m_base + (l & 15);
+    const int col_b = n_base + (l & 15);
+    const int k_half = (l >> 4) * 8;
+
+    v8f total_c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        v8f blk_c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int k_sub = 0; k_sub < 2; ++k_sub) {
+            const int k_off = kb * 32 + k_sub * 16 + k_half;
+            v2i a_vec = {0, 0};
+            v2i b_vec = {0, 0};
+            if (row_a < M) {
+                const uint8_t* pa = a_q + static_cast<std::size_t>(row_a) * K + k_off;
+                a_vec[0] = *reinterpret_cast<const int*>(pa);
+                a_vec[1] = *reinterpret_cast<const int*>(pa + 4);
+            }
+            if (col_b < N) {
+                const uint8_t* pb = w_q + static_cast<std::size_t>(col_b) * K + k_off;
+                b_vec[0] = *reinterpret_cast<const int*>(pb);
+                b_vec[1] = *reinterpret_cast<const int*>(pb + 4);
+            }
+            v8f sub_c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if PROMETHEVS_HAS_WMMA_FP8_GFX12
+            sub_c = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a_vec, b_vec, sub_c);
+#else
+            (void)a_vec; (void)b_vec;
+#endif
+            blk_c += sub_c;
+        }
+        const float ws_val = (col_b < N) ? w_s[static_cast<std::size_t>(col_b / 32) * kb_cnt + kb] : 0.0f;
+        const int r0 = m_base + (l >> 4) * 8;
+        for (int idx = 0; idx < 8; ++idx) {
+            const int r = r0 + idx;
+            if (r < M && col_b < N) {
+                total_c[idx] += blk_c[idx] * a_s[static_cast<std::size_t>(r) * kb_cnt + kb] * ws_val;
+            }
+        }
+    }
+
+    const int r0 = m_base + (l >> 4) * 8;
+    for (int idx = 0; idx < 8; ++idx) {
+        const int r = r0 + idx;
+        if (r < M && col_b < N) {
+            out[static_cast<std::size_t>(r) * N + col_b] = total_c[idx];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. expert_fp4_swiglu: Gate+Up+SwiGLU, then Down+route_w.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ double fp4_row_dot_k(const float* __restrict__ xm,
+                                                const uint8_t* __restrict__ w_c_row,
+                                                const uint8_t* __restrict__ w_s_row,
+                                                int kb_cnt, int tid) {
+    double acc = 0.0;
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        const uint8_t byte_val = w_c_row[kb * 16 + (tid >> 1)];
+        const uint8_t nib = (tid & 1) ? (byte_val >> 4) : (byte_val & 0xFu);
+        double p = static_cast<double>(e2m1_decode_dev(nib)) *
+                   static_cast<double>(xm[kb * 32 + tid]);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (tid == 0) {
+            acc += p * static_cast<double>(e8m0_decode_dev(w_s_row[kb]));
+        }
+    }
+    return acc;
+}
+
+__global__ void gate_up_swiglu_fp4_kernel(const float* __restrict__ x, int M, int D, int FF,
+                                          const uint8_t* __restrict__ w1_c,
+                                          const uint8_t* __restrict__ w1_s,
+                                          const uint8_t* __restrict__ w3_c,
+                                          const uint8_t* __restrict__ w3_s,
+                                          float swiglu_limit,
+                                          float* __restrict__ hidden) {
+    const int f = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || f >= FF) return;
+
+    const int tid = threadIdx.x;
+    const int kb_cnt = D / 32;
+    const std::size_t kh = static_cast<std::size_t>(D) / 2;
+    const float* xm = x + static_cast<std::size_t>(m) * D;
+
+    const double g = fp4_row_dot_k(xm, w1_c + static_cast<std::size_t>(f) * kh,
+                                   w1_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
+    const double u = fp4_row_dot_k(xm, w3_c + static_cast<std::size_t>(f) * kh,
+                                   w3_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
+    if (tid == 0) {
+        float gf = static_cast<float>(g);
+        float uf = static_cast<float>(u);
+        if (swiglu_limit > 0.0f) {
+            gf = fminf(gf, swiglu_limit);
+            uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
+        }
+        const float sig = 1.0f / (1.0f + expf(-gf));
+        hidden[static_cast<std::size_t>(m) * FF + f] = (gf * sig) * uf;
+    }
+}
+
+__global__ void down_proj_fp4_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                     const uint8_t* __restrict__ w2_c,
+                                     const uint8_t* __restrict__ w2_s,
+                                     const float* __restrict__ route_w,
+                                     float* __restrict__ out) {
+    const int d = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || d >= D) return;
+
+    const int tid = threadIdx.x;
+    const int kb_cnt = FF / 32;
+    const std::size_t kh = static_cast<std::size_t>(FF) / 2;
+    const float* hm = hidden + static_cast<std::size_t>(m) * FF;
+
+    const double acc = fp4_row_dot_k(hm, w2_c + static_cast<std::size_t>(d) * kh,
+                                     w2_s + static_cast<std::size_t>(d) * kb_cnt, kb_cnt, tid);
+    if (tid == 0) {
+        const float rw = route_w ? route_w[m] : 1.0f;
+        out[static_cast<std::size_t>(m) * D + d] = static_cast<float>(acc) * rw;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. expert_b2_swiglu: Decodes b2v1 [codes stream][meta stream] directly on GPU
+//    using constant-memory 1365-entry gv LUT!
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t extract_b2_rank(const uint8_t* mtile, int r) {
+    const int bit0 = 11 * r;
+    const int byte0 = bit0 >> 3;
+    const int shift = bit0 & 7;
+    const uint32_t w = static_cast<uint32_t>(mtile[byte0]) |
+                       (static_cast<uint32_t>(mtile[byte0 + 1]) << 8) |
+                       (static_cast<uint32_t>(mtile[byte0 + 2]) << 16);
+    return (w >> shift) & 0x7FFu;
+}
+
+__device__ __forceinline__ double b2_row_dot_k(const float* __restrict__ xm,
+                                               const uint8_t* __restrict__ b2_sec,
+                                               int N, int K, int row, int tid) {
+    const std::size_t ncb = static_cast<std::size_t>(K) / 32;
+    const std::size_t nt = (static_cast<std::size_t>(N) / 8) * ncb;
+    const uint8_t* codes_base = b2_sec;
+    const uint8_t* meta_base = b2_sec + nt * 64;
+
+    const int rt = row >> 3;
+    const int r = row & 7;
+    const int code_byte_idx = (tid >> 1) & 7;
+    const int code_shift = ((tid & 1) * 4) + ((tid >> 4) * 2);
+
+    double acc = 0.0;
+    for (std::size_t cb = 0; cb < ncb; ++cb) {
+        const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
+        const uint8_t* c_row8 = codes_base + t * 64 + r * 8;
+        const uint8_t* mtile = meta_base + t * 19;
+        const uint32_t rank = extract_b2_rank(mtile, r);
+        const uint8_t level = (c_row8[code_byte_idx] >> code_shift) & 3u;
+        const int16_t w_int = d_b2_gv[rank][level];
+
+        double p = static_cast<double>(w_int) * static_cast<double>(xm[cb * 32 + tid]);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (tid == 0) {
+            acc += p * static_cast<double>(e8m0_decode_dev(mtile[11 + r]));
+        }
+    }
+    return acc;
+}
+
+__global__ void gate_up_swiglu_b2_kernel(const float* __restrict__ x, int M, int D, int FF,
+                                         const uint8_t* __restrict__ b2_w1,
+                                         const uint8_t* __restrict__ b2_w3,
+                                         float swiglu_limit,
+                                         float* __restrict__ hidden) {
+    const int f = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || f >= FF) return;
+
+    const int tid = threadIdx.x;
+    const float* xm = x + static_cast<std::size_t>(m) * D;
+    const double g = b2_row_dot_k(xm, b2_w1, FF, D, f, tid);
+    const double u = b2_row_dot_k(xm, b2_w3, FF, D, f, tid);
+    if (tid == 0) {
+        float gf = static_cast<float>(g);
+        float uf = static_cast<float>(u);
+        if (swiglu_limit > 0.0f) {
+            gf = fminf(gf, swiglu_limit);
+            uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
+        }
+        const float sig = 1.0f / (1.0f + expf(-gf));
+        hidden[static_cast<std::size_t>(m) * FF + f] = (gf * sig) * uf;
+    }
+}
+
+__global__ void down_proj_b2_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                    const uint8_t* __restrict__ b2_w2,
+                                    const float* __restrict__ route_w,
+                                    float* __restrict__ out) {
+    const int d = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || d >= D) return;
+
+    const int tid = threadIdx.x;
+    const float* hm = hidden + static_cast<std::size_t>(m) * FF;
+    const double acc = b2_row_dot_k(hm, b2_w2, D, FF, d, tid);
+    if (tid == 0) {
+        const float rw = route_w ? route_w[m] : 1.0f;
+        out[static_cast<std::size_t>(m) * D + d] = static_cast<float>(acc) * rw;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. sparse_attn: 64-wide blocks, BF16 cast on p, attn_sink added last.
+//    Grid: (H, M, B), Block: 64 threads.
+// ---------------------------------------------------------------------------
+__global__ void sparse_attn_kernel(const float* __restrict__ q,
+                                   const float* __restrict__ kv,
+                                   const float* __restrict__ attn_sink,
+                                   const int32_t* __restrict__ topk_idxs,
+                                   int B, int M, int H, int D, int S, int topk,
+                                   float softmax_scale, float* __restrict__ out) {
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int b = blockIdx.z;
+    if (b >= B || m >= M || h >= H) return;
+
+    const int tid = threadIdx.x;
+    const float* q_bmh = q + ((static_cast<std::size_t>(b) * M + m) * H + h) * D;
+    const float* kv_b = kv + static_cast<std::size_t>(b) * S * D;
+    const int32_t* idx_bm = topk_idxs + (static_cast<std::size_t>(b) * M + m) * topk;
+    float* o_bmh = out + ((static_cast<std::size_t>(b) * M + m) * H + h) * D;
+
+    extern __shared__ float smem[];
+    float* s_scores = smem;
+    float* s_p = smem + 64;
+    int32_t* s_pos = reinterpret_cast<int32_t*>(smem + 128);
+    float* s_acc = smem + 192;
+
+    for (int d = tid; d < D; d += 64) {
+        s_acc[d] = 0.0f;
+    }
+    __syncthreads();
+
+    float m_old = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (int blk = 0; blk < topk; blk += 64) {
+        const int j = blk + tid;
+        int32_t pos = -1;
+        float sc = -INFINITY;
+        if (j < topk) {
+            pos = idx_bm[j];
+            if (pos >= 0 && pos < S) {
+                const float* kv_p = kv_b + static_cast<std::size_t>(pos) * D;
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    dot += q_bmh[d] * kv_p[d];
+                }
+                sc = dot * softmax_scale;
+            } else {
+                pos = -1;
+            }
+        }
+        s_pos[tid] = pos;
+        s_scores[tid] = sc;
+        __syncthreads();
+
+        float m_blk = s_scores[0];
+        for (int i = 1; i < 64; ++i) {
+            if (s_scores[i] > m_blk) m_blk = s_scores[i];
+        }
+        const float m_new = (m_blk > m_old) ? m_blk : m_old;
+        if (isfinite(m_new)) {
+            const float rescale = isfinite(m_old) ? expf(m_old - m_new) : 0.0f;
+            if (s_pos[tid] >= 0) {
+                s_p[tid] = bf16_round_dev(expf(s_scores[tid] - m_new));
+            } else {
+                s_p[tid] = 0.0f;
+            }
+            __syncthreads();
+
+            float blk_p_sum = 0.0f;
+            for (int i = 0; i < 64; ++i) blk_p_sum += s_p[i];
+            sum_exp = sum_exp * rescale + blk_p_sum;
+
+            for (int d = tid; d < D; d += 64) {
+                float a = s_acc[d] * rescale;
+                for (int i = 0; i < 64; ++i) {
+                    const int32_t p_idx = s_pos[i];
+                    if (p_idx >= 0) {
+                        a += s_p[i] * kv_b[static_cast<std::size_t>(p_idx) * D + d];
+                    }
+                }
+                s_acc[d] = a;
+            }
+            m_old = m_new;
+        }
+        __syncthreads();
+    }
+
+    if (attn_sink) {
+        if (isfinite(m_old)) {
+            sum_exp += expf(attn_sink[h] - m_old);
+        } else {
+            sum_exp += 1.0f;
+        }
+    }
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (int d = tid; d < D; d += 64) {
+        o_bmh[d] = s_acc[d] * inv_sum;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. hc_split_sinkhorn
+// ---------------------------------------------------------------------------
+__global__ void hc_split_sinkhorn_kernel(const float* __restrict__ mixes,
+                                         const float* __restrict__ hc_scale,
+                                         const float* __restrict__ hc_base,
+                                         int N_tok, int hc_mult, int iters, float eps,
+                                         float* __restrict__ pre_out,
+                                         float* __restrict__ post_out,
+                                         float* __restrict__ comb_out) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= N_tok) return;
+
+    const int comb_sz = hc_mult * hc_mult;
+    const int stride = 2 * hc_mult + comb_sz;
+    const float s_pre = hc_scale ? hc_scale[0] : 1.0f;
+    const float s_post = hc_scale ? hc_scale[1] : 1.0f;
+    const float s_comb = hc_scale ? hc_scale[2] : 1.0f;
+
+    const float* mt = mixes + static_cast<std::size_t>(t) * stride;
+    float* pre_t = pre_out + static_cast<std::size_t>(t) * hc_mult;
+    float* post_t = post_out + static_cast<std::size_t>(t) * hc_mult;
+    float* comb_t = comb_out + static_cast<std::size_t>(t) * comb_sz;
+
+    for (int i = 0; i < hc_mult; ++i) {
+        const float b_pre = hc_base ? hc_base[i] : 0.0f;
+        const float b_post = hc_base ? hc_base[hc_mult + i] : 0.0f;
+        pre_t[i] = 1.0f / (1.0f + expf(-(mt[i] * s_pre + b_pre)));
+        post_t[i] = 2.0f / (1.0f + expf(-(mt[hc_mult + i] * s_post + b_post)));
+    }
+
+    float max_c = -INFINITY;
+    for (int i = 0; i < comb_sz; ++i) {
+        const float b_c = hc_base ? hc_base[2 * hc_mult + i] : 0.0f;
+        const float v = mt[2 * hc_mult + i] * s_comb + b_c;
+        comb_t[i] = v;
+        if (v > max_c) max_c = v;
+    }
+    for (int i = 0; i < comb_sz; ++i) {
+        comb_t[i] = expf(comb_t[i] - max_c);
+    }
+    for (int it = 0; it < iters; ++it) {
+        for (int r = 0; r < hc_mult; ++r) {
+            float rsum = 0.0f;
+            for (int c = 0; c < hc_mult; ++c) rsum += comb_t[r * hc_mult + c];
+            const float inv = 1.0f / (rsum + eps);
+            for (int c = 0; c < hc_mult; ++c) comb_t[r * hc_mult + c] *= inv;
+        }
+        for (int c = 0; c < hc_mult; ++c) {
+            float csum = 0.0f;
+            for (int r = 0; r < hc_mult; ++r) csum += comb_t[r * hc_mult + c];
+            const float inv = 1.0f / (csum + eps);
+            for (int r = 0; r < hc_mult; ++r) comb_t[r * hc_mult + c] *= inv;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. rmsnorm
+// ---------------------------------------------------------------------------
+__global__ void rmsnorm_kernel(const float* __restrict__ x,
+                               const float* __restrict__ w,
+                               int M, int D, float eps,
+                               float* __restrict__ out) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const float* xm = x + static_cast<std::size_t>(m) * D;
+    float* om = out + static_cast<std::size_t>(m) * D;
+
+    double ss = 0.0;
+    for (int d = tid; d < D; d += blockDim.x) {
+        const double v = static_cast<double>(xm[d]);
+        ss += v * v;
+    }
+    __shared__ double s_sum[256];
+    s_sum[tid] = ss;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    const float inv_rms = static_cast<float>(rsqrt(s_sum[0] / static_cast<double>(D) + static_cast<double>(eps)));
+    for (int d = tid; d < D; d += blockDim.x) {
+        const float wi = w ? w[d] : 1.0f;
+        om[d] = xm[d] * inv_rms * wi;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. yarn_rope
+// ---------------------------------------------------------------------------
+__global__ void yarn_rope_kernel(float* __restrict__ x,
+                                 const float* __restrict__ freqs_cos,
+                                 const float* __restrict__ freqs_sin,
+                                 int B, int S, int H, int rd, int stride_d, bool inverse) {
+    const int h = blockIdx.x;
+    const int s = blockIdx.y;
+    const int b = blockIdx.z;
+    if (b >= B || s >= S || h >= H) return;
+
+    const int half = rd / 2;
+    const float* cs = freqs_cos + static_cast<std::size_t>(s) * half;
+    const float* sn = freqs_sin + static_cast<std::size_t>(s) * half;
+    float* xh = x + ((static_cast<std::size_t>(b) * S + s) * H + h) * stride_d;
+
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const float x0 = xh[i];
+        const float x1 = xh[i + half];
+        const float c = cs[i];
+        const float sv = inverse ? -sn[i] : sn[i];
+        xh[i] = x0 * c - x1 * sv;
+        xh[i + half] = x0 * sv + x1 * c;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. moe_gate_topk
+// ---------------------------------------------------------------------------
+__global__ void moe_gate_topk_kernel(const float* __restrict__ logits,
+                                     const float* __restrict__ bias,
+                                     int M, int E, int topk, float route_scale,
+                                     float* __restrict__ weights_out,
+                                     int32_t* __restrict__ idx_out) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    extern __shared__ float s_buf[];
+    float* s_scores = s_buf;
+    float* s_sel = s_buf + E;
+
+    const float* lm = logits + static_cast<std::size_t>(m) * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const float lv = lm[e];
+        const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
+        const float sc = sqrtf(fmaxf(sp, 0.0f));
+        s_scores[e] = sc;
+        s_sel[e] = sc + (bias ? bias[e] : 0.0f);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            int best_e = 0;
+            float best_v = -INFINITY;
+            for (int e = 0; e < E; ++e) {
+                const float v = s_sel[e];
+                if (v > best_v) {
+                    best_v = v;
+                    best_e = e;
+                }
+            }
+            s_sel[best_e] = -INFINITY;
+            idx_out[static_cast<std::size_t>(m) * topk + k] = best_e;
+            weights_out[static_cast<std::size_t>(m) * topk + k] = s_scores[best_e];
+            wsum += s_scores[best_e];
+        }
+        const float inv = (wsum > 0.0f) ? (route_scale / wsum) : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            weights_out[static_cast<std::size_t>(m) * topk + k] *= inv;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. engram_fuse
+// ---------------------------------------------------------------------------
+__global__ void engram_fuse_kernel(float* __restrict__ h,
+                                     const float* __restrict__ key,
+                                     const float* __restrict__ value,
+                                     const float* __restrict__ q_w,
+                                     const float* __restrict__ k_w,
+                                     int N_tok, int hc_mult, int D, float eps) {
+    const int m = blockIdx.x;
+    const int t = blockIdx.y;
+    if (t >= N_tok || m >= hc_mult) return;
+
+    const int tid = threadIdx.x;
+    const float* kt = key + static_cast<std::size_t>(t) * D;
+    const float* vt = value + static_cast<std::size_t>(t) * D;
+    float* hm = h + (static_cast<std::size_t>(t) * hc_mult + m) * D;
+
+    double q_ss = 0.0, k_ss = 0.0;
+    for (int d = tid; d < D; d += blockDim.x) {
+        const double qv = static_cast<double>(hm[d]);
+        const double kv = static_cast<double>(kt[d]);
+        q_ss += qv * qv;
+        k_ss += kv * kv;
+    }
+    __shared__ double s_q[256], s_k[256];
+    s_q[tid] = q_ss;
+    s_k[tid] = k_ss;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_q[tid] += s_q[tid + s];
+            s_k[tid] += s_k[tid + s];
+        }
+        __syncthreads();
+    }
+    const float q_inv_rms = static_cast<float>(rsqrt(s_q[0] / static_cast<double>(D) + static_cast<double>(eps)));
+    const float k_inv_rms = static_cast<float>(rsqrt(s_k[0] / static_cast<double>(D) + static_cast<double>(eps)));
+
+    double dot = 0.0;
+    for (int d = tid; d < D; d += blockDim.x) {
+        const float qn = hm[d] * q_inv_rms * (q_w ? q_w[d] : 1.0f);
+        const float kn = kt[d] * k_inv_rms * (k_w ? k_w[d] : 1.0f);
+        dot += static_cast<double>(qn) * static_cast<double>(kn);
+    }
+    s_q[tid] = dot;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_q[tid] += s_q[tid + s];
+        __syncthreads();
+    }
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(D));
+    const float alpha = 1.0f / (1.0f + expf(-static_cast<float>(s_q[0]) * inv_sqrt_d));
+    for (int d = tid; d < D; d += blockDim.x) {
+        hm[d] += alpha * vt[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host launch wrappers
+// ---------------------------------------------------------------------------
+void launch_act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out, hipStream_t stream) {
+    dim3 grid(K / 32, M);
+    hipLaunchKernelGGL(act_quant_fp8_kernel, grid, dim3(32), 0, stream, x, M, K, q_out, s_out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale, hipStream_t stream) {
+    dim3 grid(K / block_size, M);
+    hipLaunchKernelGGL(fp4_act_quant_inplace_kernel, grid, dim3(32), 0, stream, x, M, K, block_size, e4m3_scale);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
+                       int M, int N, int K, float* out, hipStream_t stream) {
+    dim3 grid(N, M);
+    hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(32), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+bool launch_linear_fp8_wmma(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
+                            int M, int N, int K, float* out, hipStream_t stream) {
+    dim3 grid((N + 15) / 16, (M + 15) / 16);
+    hipLaunchKernelGGL(linear_fp8_wmma_kernel, grid, dim3(32), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    HIP_CHECK(hipGetLastError());
+    return true;
+}
+
+void launch_expert_fp4_swiglu(const float* x, int M, int D, int FF,
+                              const uint8_t* w1_c, const uint8_t* w1_s,
+                              const uint8_t* w2_c, const uint8_t* w2_s,
+                              const uint8_t* w3_c, const uint8_t* w3_s,
+                              const float* route_w, float swiglu_limit,
+                              float* hidden_scratch, float* out, hipStream_t stream) {
+    hipLaunchKernelGGL(gate_up_swiglu_fp4_kernel, dim3(FF, M), dim3(32), 0, stream,
+                       x, M, D, FF, w1_c, w1_s, w3_c, w3_s, swiglu_limit, hidden_scratch);
+    HIP_CHECK(hipGetLastError());
+    hipLaunchKernelGGL(down_proj_fp4_kernel, dim3(D, M), dim3(32), 0, stream,
+                       hidden_scratch, M, D, FF, w2_c, w2_s, route_w, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_expert_b2_swiglu(const float* x, int M, int D, int FF,
+                             const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
+                             const float* route_w, float swiglu_limit,
+                             float* hidden_scratch, float* out, hipStream_t stream) {
+    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3(FF, M), dim3(32), 0, stream,
+                       x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+    HIP_CHECK(hipGetLastError());
+    hipLaunchKernelGGL(down_proj_b2_kernel, dim3(D, M), dim3(32), 0, stream,
+                       hidden_scratch, M, D, FF, b2_w2, route_w, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_sparse_attn(const float* q, const float* kv, const float* attn_sink,
+                        const int32_t* topk_idxs, int B, int M, int H, int D, int S, int topk,
+                        float softmax_scale, float* out, hipStream_t stream) {
+    const std::size_t smem_bytes = (192 + static_cast<std::size_t>(D)) * sizeof(float);
+    hipLaunchKernelGGL(sparse_attn_kernel, dim3(H, M, B), dim3(64), smem_bytes, stream,
+                       q, kv, attn_sink, topk_idxs, B, M, H, D, S, topk, softmax_scale, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_hc_split_sinkhorn(const float* mixes, const float* hc_scale, const float* hc_base,
+                              int N_tok, int hc_mult, int iters, float eps,
+                              float* pre_out, float* post_out, float* comb_out, hipStream_t stream) {
+    const int threads = 64;
+    const int blocks = (N_tok + threads - 1) / threads;
+    hipLaunchKernelGGL(hc_split_sinkhorn_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       mixes, hc_scale, hc_base, N_tok, hc_mult, iters, eps, pre_out, post_out, comb_out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_rmsnorm(const float* x, const float* w, int M, int D, float eps, float* out, hipStream_t stream) {
+    hipLaunchKernelGGL(rmsnorm_kernel, dim3(M), dim3(256), 0, stream, x, w, M, D, eps, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_yarn_rope(float* x, const float* freqs_cos, const float* freqs_sin,
+                      int B, int S, int H, int rd, int stride_d, bool inverse, hipStream_t stream) {
+    const int half = rd / 2;
+    const int threads = (half < 256) ? half : 256;
+    hipLaunchKernelGGL(yarn_rope_kernel, dim3(H, S, B), dim3(threads), 0, stream,
+                       x, freqs_cos, freqs_sin, B, S, H, rd, stride_d, inverse);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_moe_gate_topk(const float* logits, const float* bias, int M, int E, int topk,
+                          float route_scale, float* weights_out, int32_t* idx_out, hipStream_t stream) {
+    const std::size_t smem_bytes = static_cast<std::size_t>(E) * 2 * sizeof(float);
+    hipLaunchKernelGGL(moe_gate_topk_kernel, dim3(M), dim3(256), smem_bytes, stream,
+                       logits, bias, M, E, topk, route_scale, weights_out, idx_out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_engram_fuse(float* h, const float* key, const float* value,
+                        const float* q_w, const float* k_w,
+                        int N_tok, int hc_mult, int D, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL(engram_fuse_kernel, dim3(hc_mult, N_tok), dim3(256), 0, stream,
+                       h, key, value, q_w, k_w, N_tok, hc_mult, D, eps);
+    HIP_CHECK(hipGetLastError());
+}
+
+}  // namespace promethevs::gpu::hip_kernels
