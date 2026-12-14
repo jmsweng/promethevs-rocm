@@ -1,0 +1,9 @@
+build*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+.cache/
+plan.md
