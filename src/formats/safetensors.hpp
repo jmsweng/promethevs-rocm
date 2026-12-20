@@ -381,6 +381,12 @@ public:
 
     size_t tensor_count() const { return tensors_.size(); }
 
+    void advise_dontneed() {
+        if (mapped_ != nullptr && file_size_ > 0) {
+            ::madvise(const_cast<uint8_t*>(mapped_), file_size_, MADV_DONTNEED);
+        }
+    }
+
 private:
     int fd_ = -1;
     const uint8_t* mapped_ = nullptr;
@@ -608,6 +614,14 @@ public:
     }
 
     size_t tensor_count() const { return weight_map_.size(); }
+
+    void release_shards() {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& kv : shards_) {
+            if (kv.second) kv.second->advise_dontneed();
+        }
+        shards_.clear();
+    }
 
 private:
     std::vector<std::string> dirs_;

@@ -1,16 +1,27 @@
 // planepack.cpp -- Pack HV41PLPK correction planes from safetensors + HV41B2PK.
 //
+// Supports both DeepSeek-V4.1-Flash-1214 naming:
+//   layers.{L}.ffn.experts.{E}.{w1,w2,w3}.{weight,scale}
+// and legacy test naming:
+//   model.layers.{L}.mlp.experts.{E}.{gate_proj,down_proj,up_proj}.{weight,scale}
+//
 // Usage: planepack --model-dir <dirs> --b2-pack <pack> --out <plane_pack> [options]
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "formats/b2_format.hpp"
 #include "formats/plane_format.hpp"
@@ -77,6 +88,26 @@ struct B2IndexEntry {
     uint64_t w3_bytes;
 };
 
+struct CodebookDisk {
+    char             magic[8];      // "HV41CB02"
+    uint32_t         version;       // 2
+    uint32_t         samples_used;
+    hv41pl::Codebook cb;
+};
+
+bool validate_codebook(const hv41pl::Codebook& cb) {
+    for (int a = 0; a < 15; ++a) {
+        for (int b = 0; b < 15; ++b) {
+            for (int k = 0; k < 7; ++k) {
+                const int8_t off = cb.top7[a][b][k];
+                if (off == 99) continue;
+                if (off < -a || off > b) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool pread_all(int fd, void* buf, size_t len, off_t offset) {
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
@@ -106,6 +137,37 @@ void* alloc_aligned_4k(size_t bytes) {
     return ptr;
 }
 
+bool find_expert_tensors(const promethevs::fmt::SafetensorsIndex& st,
+                         uint32_t layer, uint32_t exp, uint32_t m,
+                         promethevs::fmt::TensorView& w_view,
+                         promethevs::fmt::TensorView& s_view,
+                         std::string& tried_name) {
+    static const char* kNames1214[3] = {"w1", "w2", "w3"};
+    static const char* kNamesLegacy[3] = {"gate_proj", "down_proj", "up_proj"};
+
+    std::string base1214 = "layers." + std::to_string(layer) +
+                           ".ffn.experts." + std::to_string(exp) + "." + kNames1214[m];
+    tried_name = base1214 + ".weight";
+    w_view = st.get_tensor(tried_name);
+    if (w_view.valid()) {
+        s_view = st.get_tensor(base1214 + ".scale");
+        if (!s_view.valid()) s_view = st.get_tensor(base1214 + ".weight_scale_inv");
+        if (!s_view.valid()) s_view = st.get_tensor(base1214 + ".weight_scale");
+        return true;
+    }
+
+    std::string baseLegacy = "model.layers." + std::to_string(layer) +
+                             ".mlp.experts." + std::to_string(exp) + "." + kNamesLegacy[m];
+    w_view = st.get_tensor(baseLegacy + ".weight");
+    if (w_view.valid()) {
+        s_view = st.get_tensor(baseLegacy + ".scale");
+        if (!s_view.valid()) s_view = st.get_tensor(baseLegacy + ".weight_scale_inv");
+        if (!s_view.valid()) s_view = st.get_tensor(baseLegacy + ".weight_scale");
+        return true;
+    }
+    return false;
+}
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s --model-dir <dirs> --b2-pack <pack> --out <plane_pack> [options]\n"
@@ -114,7 +176,7 @@ void print_usage(const char* prog) {
         "  --model-dir <dirs>     Semicolon-separated safetensors directories\n"
         "  --b2-pack <path>       Input HV41B2PK pack file\n"
         "  --b2-index <path>      Input HV41B2IX index file (default: <b2-pack>.idx)\n"
-        "  --codebook <path>      Optional 15x15x7 codebook file from plane_stats\n"
+        "  --codebook <path>      Optional HV41CB02 15x15x7 codebook file from plane_stats\n"
         "  --out <path>           Output HV41PLPK pack file\n"
         "  --index <path>         Output index file (default: <out>.idx)\n"
         "  --verify               Verify bit-exact restoration via hv41pl::restore_matrix\n"
@@ -212,7 +274,7 @@ int main(int argc, char** argv) {
     }
     ::close(b2_ix_fd);
 
-    hv41pl::Codebook cb{};
+    hv41pl::Codebook cb = hv41pl::default_codebook();
     if (!cb_path.empty()) {
         int cb_fd = ::open(cb_path.c_str(), O_RDONLY);
         if (cb_fd < 0) {
@@ -220,10 +282,17 @@ int main(int argc, char** argv) {
             ::close(b2_fd);
             return 1;
         }
-        // Load codebook bytes if compatible, or fall back gracefully.
-        struct stat st_cb{};
-        if (::fstat(cb_fd, &st_cb) == 0 && static_cast<size_t>(st_cb.st_size) >= sizeof(cb)) {
-            pread_all(cb_fd, &cb, sizeof(cb), 0);
+        CodebookDisk disk{};
+        if (pread_all(cb_fd, &disk, sizeof(disk), 0) &&
+            std::memcmp(disk.magic, "HV41CB02", 8) == 0 &&
+            disk.version == 2 &&
+            validate_codebook(disk.cb)) {
+            cb = disk.cb;
+            std::printf("[planepack] Loaded HV41CB02 codebook (samples=%u) from %s\n",
+                        disk.samples_used, cb_path.c_str());
+        } else {
+            std::fprintf(stderr, "[planepack] WARNING: %s is not a valid HV41CB02 codebook; using default codebook.\n",
+                         cb_path.c_str());
         }
         ::close(cb_fd);
     }
@@ -236,8 +305,7 @@ int main(int argc, char** argv) {
     }
 
     PlanePackHeader* hdr = static_cast<PlanePackHeader*>(alloc_aligned_4k(sizeof(PlanePackHeader)));
-    uint8_t* b2_rec = static_cast<uint8_t*>(alloc_aligned_4k(b2_hdr.expert_record_bytes));
-    if (!hdr || !b2_rec) {
+    if (!hdr) {
         std::fprintf(stderr, "posix_memalign failed\n");
         ::close(out_fd);
         ::close(b2_fd);
@@ -256,13 +324,11 @@ int main(int argc, char** argv) {
     if (!pwrite_all(out_fd, hdr, sizeof(PlanePackHeader), 0)) {
         std::perror("pwrite PlanePackHeader");
         std::free(hdr);
-        std::free(b2_rec);
         ::close(out_fd);
         ::close(b2_fd);
         return 1;
     }
 
-    const char* proj_names[3] = {"gate_proj", "down_proj", "up_proj"};
     const uint32_t D = b2_hdr.hidden_size;
     const uint32_t FF = b2_hdr.intermediate_size;
     const uint32_t proj_N[3] = {FF, D, FF};
@@ -275,125 +341,165 @@ int main(int argc, char** argv) {
     pl_entries.reserve(b2_entries.size());
     off_t cur_off = sizeof(PlanePackHeader);
 
-    std::vector<uint8_t> rq_codes;
-    std::vector<uint8_t> pl_sec;
-    std::vector<uint8_t> restored_codes;
-
-    for (const auto& e : b2_entries) {
-        if (!pread_all(b2_fd, b2_rec, b2_hdr.expert_record_bytes, static_cast<off_t>(e.offset))) {
-            std::fprintf(stderr, "pread b2 failed at layer=%u expert=%u\n", e.layer, e.expert);
+    const size_t batch_cap = std::min<size_t>(b2_entries.size(), 16u);
+    std::vector<uint8_t*> b2_bufs(batch_cap, nullptr);
+    for (size_t b = 0; b < batch_cap; ++b) {
+        b2_bufs[b] = static_cast<uint8_t*>(alloc_aligned_4k(b2_hdr.expert_record_bytes));
+        if (!b2_bufs[b]) {
+            std::fprintf(stderr, "posix_memalign failed for b2 buffer\n");
+            for (size_t k = 0; k < b; ++k) std::free(b2_bufs[k]);
             std::free(hdr);
-            std::free(b2_rec);
             ::close(out_fd);
             ::close(b2_fd);
             return 1;
         }
+    }
 
-        PlaneIndexEntry pe{};
-        pe.layer = e.layer;
-        pe.expert = e.expert;
-        pe.offset = static_cast<uint64_t>(cur_off);
+    const auto t_start = std::chrono::steady_clock::now();
+    bool failed = false;
+    uint32_t last_layer = b2_entries.empty() ? 0 : b2_entries[0].layer;
+    size_t layers_done = 0;
 
-        size_t b2_off = 0;
-        uint64_t sec_sizes[3] = {0, 0, 0};
-
-        for (uint32_t m = 0; m < 3; ++m) {
-            std::string tname = "model.layers." + std::to_string(e.layer) +
-                                ".mlp.experts." + std::to_string(e.expert) + "." +
-                                proj_names[m] + ".weight";
-            auto orig = st.get_tensor(tname);
-            if (!orig.valid()) {
-                std::fprintf(stderr, "Missing tensor: %s\n", tname.c_str());
-                std::free(hdr);
-                std::free(b2_rec);
-                ::close(out_fd);
-                ::close(b2_fd);
-                return 1;
+    for (size_t idx0 = 0; idx0 < b2_entries.size() && !failed; idx0 += batch_cap) {
+        const size_t bcnt = std::min<size_t>(batch_cap, b2_entries.size() - idx0);
+        for (size_t bi = 0; bi < bcnt; ++bi) {
+            const auto& e = b2_entries[idx0 + bi];
+            if (!pread_all(b2_fd, b2_bufs[bi], b2_hdr.expert_record_bytes, static_cast<off_t>(e.offset))) {
+                std::fprintf(stderr, "pread b2 failed at layer=%u expert=%u\n", e.layer, e.expert);
+                failed = true;
+                break;
             }
+        }
+        if (failed) break;
 
-            const uint32_t N = proj_N[m];
-            const uint32_t K = proj_K[m];
-            const size_t code_bytes = static_cast<size_t>(N) * (K / 2);
+        std::vector<std::vector<uint8_t>> sec_out(bcnt * 3);
+        std::vector<int> b_err(bcnt, 0);
 
-            rq_codes.resize(code_bytes);
-            if (hv41b2::decode_matrix(b2_rec + b2_off, proj_b2_bytes[m], N, K,
-                                      rq_codes.data(), nullptr) != 0) {
-                std::fprintf(stderr, "decode_matrix failed at layer=%u expert=%u m=%u\n",
-                             e.layer, e.expert, m);
-                std::free(hdr);
-                std::free(b2_rec);
-                ::close(out_fd);
-                ::close(b2_fd);
-                return 1;
-            }
-
-            std::string sname = "model.layers." + std::to_string(e.layer) +
-                                ".mlp.experts." + std::to_string(e.expert) + "." +
-                                proj_names[m] + ".scale";
-            auto orig_s = st.get_tensor(sname);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int bi = 0; bi < static_cast<int>(bcnt); ++bi) {
+            const auto& e = b2_entries[idx0 + static_cast<size_t>(bi)];
+            const uint8_t* b2_rec = b2_bufs[static_cast<size_t>(bi)];
+            size_t b2_off = 0;
             std::vector<uint8_t> fallback_scales;
-            const uint8_t* scales_ptr = nullptr;
-            if (orig_s.valid()) {
-                scales_ptr = orig_s.ptr;
-            } else {
-                fallback_scales.assign(static_cast<size_t>(N) * (K / 32), 127);
-                scales_ptr = fallback_scales.data();
-            }
+            std::vector<uint8_t> restored_codes;
+            std::vector<uint8_t> restored_scales;
 
-            pl_sec.clear();
-            if (hv41pl::encode_section(orig.ptr, scales_ptr, b2_rec + b2_off,
-                                       N, K, true, e.layer, e.expert, m,
-                                       pl_sec, cb) != 0) {
-                std::fprintf(stderr, "hv41pl::encode_section failed at layer=%u expert=%u m=%u\n",
-                             e.layer, e.expert, m);
-                std::free(hdr);
-                std::free(b2_rec);
-                ::close(out_fd);
-                ::close(b2_fd);
-                return 1;
-            }
-
-            if (verify) {
-                restored_codes.resize(code_bytes);
-                std::vector<uint8_t> restored_scales(static_cast<size_t>(N) * (K / 32));
-                if (hv41pl::restore_matrix(b2_rec + b2_off, pl_sec.data(),
-                                           N, K, restored_codes.data(),
-                                           restored_scales.data(), 0, true, &cb) != 0 ||
-                    std::memcmp(restored_codes.data(), orig.ptr, code_bytes) != 0) {
-                    std::fprintf(stderr, "Bit-exact restore verification failed at layer=%u expert=%u m=%u\n",
-                                 e.layer, e.expert, m);
-                    std::free(hdr);
-                    std::free(b2_rec);
-                    ::close(out_fd);
-                    ::close(b2_fd);
-                    return 1;
+            for (uint32_t m = 0; m < 3; ++m) {
+                promethevs::fmt::TensorView orig, orig_s;
+                std::string tried_name;
+                if (!find_expert_tensors(st, e.layer, e.expert, m, orig, orig_s, tried_name)) {
+                    std::fprintf(stderr, "Missing tensor: %s (and legacy alias)\n", tried_name.c_str());
+                    b_err[static_cast<size_t>(bi)] = 1;
+                    break;
                 }
-            }
 
-            if (!pwrite_all(out_fd, pl_sec.data(), pl_sec.size(), cur_off)) {
-                std::perror("pwrite plane section");
-                std::free(hdr);
-                std::free(b2_rec);
-                ::close(out_fd);
-                ::close(b2_fd);
-                return 1;
+                const uint32_t N = proj_N[m];
+                const uint32_t K = proj_K[m];
+                const size_t code_bytes = static_cast<size_t>(N) * (K / 2);
+                const size_t scale_bytes = static_cast<size_t>(N) * (K / 32);
+
+                const uint8_t* scales_ptr = nullptr;
+                if (orig_s.valid() && orig_s.nbytes == scale_bytes) {
+                    scales_ptr = orig_s.ptr;
+                } else {
+                    fallback_scales.assign(scale_bytes, 127);
+                    scales_ptr = fallback_scales.data();
+                }
+
+                auto& pl_sec = sec_out[static_cast<size_t>(bi) * 3 + m];
+                pl_sec.clear();
+                if (hv41pl::encode_section(orig.ptr, scales_ptr, b2_rec + b2_off,
+                                           N, K, true, e.layer, e.expert, m,
+                                           pl_sec, cb, 1) != 0) {
+                    std::fprintf(stderr, "hv41pl::encode_section failed at layer=%u expert=%u m=%u\n",
+                                 e.layer, e.expert, m);
+                    b_err[static_cast<size_t>(bi)] = 1;
+                    break;
+                }
+
+                if (verify) {
+                    restored_codes.resize(code_bytes);
+                    restored_scales.resize(scale_bytes);
+                    if (hv41pl::restore_matrix(b2_rec + b2_off, pl_sec.data(),
+                                               N, K, restored_codes.data(),
+                                               restored_scales.data(), 1, true, &cb) != 0 ||
+                        std::memcmp(restored_codes.data(), orig.ptr, code_bytes) != 0 ||
+                        (orig_s.valid() && orig_s.nbytes == scale_bytes &&
+                         std::memcmp(restored_scales.data(), orig_s.ptr, scale_bytes) != 0)) {
+                        std::fprintf(stderr, "Bit-exact restore verification failed at layer=%u expert=%u m=%u\n",
+                                     e.layer, e.expert, m);
+                        b_err[static_cast<size_t>(bi)] = 1;
+                        break;
+                    }
+                }
+                b2_off += proj_b2_bytes[m];
             }
-            sec_sizes[m] = pl_sec.size();
-            cur_off += static_cast<off_t>(pl_sec.size());
-            b2_off += proj_b2_bytes[m];
         }
 
-        pe.w1_bytes = sec_sizes[0];
-        pe.w2_bytes = sec_sizes[1];
-        pe.w3_bytes = sec_sizes[2];
-        pl_entries.push_back(pe);
+        for (size_t bi = 0; bi < bcnt; ++bi) {
+            if (b_err[bi] != 0) {
+                failed = true;
+                break;
+            }
+            const auto& e = b2_entries[idx0 + bi];
+            PlaneIndexEntry pe{};
+            pe.layer = e.layer;
+            pe.expert = e.expert;
+            pe.offset = static_cast<uint64_t>(cur_off);
+
+            uint64_t sec_sizes[3] = {0, 0, 0};
+            for (uint32_t m = 0; m < 3; ++m) {
+                const auto& pl_sec = sec_out[bi * 3 + m];
+                if (!pwrite_all(out_fd, pl_sec.data(), pl_sec.size(), cur_off)) {
+                    std::perror("pwrite plane section");
+                    failed = true;
+                    break;
+                }
+                sec_sizes[m] = pl_sec.size();
+                cur_off += static_cast<off_t>(pl_sec.size());
+            }
+            if (failed) break;
+
+            pe.w1_bytes = sec_sizes[0];
+            pe.w2_bytes = sec_sizes[1];
+            pe.w3_bytes = sec_sizes[2];
+            pl_entries.push_back(pe);
+
+            if (e.layer != last_layer) {
+                ++layers_done;
+                last_layer = e.layer;
+                st.release_shards();
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_start).count();
+                const double pct = 100.0 * static_cast<double>(pl_entries.size()) /
+                                   static_cast<double>(std::max<size_t>(1, b2_entries.size()));
+                const double eta = (pl_entries.size() < b2_entries.size())
+                                       ? elapsed * static_cast<double>(b2_entries.size() - pl_entries.size()) /
+                                             static_cast<double>(pl_entries.size())
+                                       : 0.0;
+                std::printf("[planepack] layer %zu/%u done (%.1f%%) | elapsed=%.1fs eta=%.1fs\n",
+                            layers_done, b2_hdr.num_moe_layers, pct, elapsed, eta);
+                std::fflush(stdout);
+            }
+        }
+    }
+
+    st.release_shards();
+    for (uint8_t* p : b2_bufs) std::free(p);
+
+    if (failed) {
+        std::free(hdr);
+        ::close(out_fd);
+        ::close(b2_fd);
+        return 1;
     }
 
     int idx_fd = ::open(idx_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (idx_fd < 0) {
         std::perror("open idx_path");
         std::free(hdr);
-        std::free(b2_rec);
         ::close(out_fd);
         ::close(b2_fd);
         return 1;
@@ -407,7 +513,6 @@ int main(int argc, char** argv) {
                             pl_entries.size() * sizeof(PlaneIndexEntry), sizeof(ix_hdr));
     ::close(idx_fd);
     std::free(hdr);
-    std::free(b2_rec);
     ::close(out_fd);
     ::close(b2_fd);
 

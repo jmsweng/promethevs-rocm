@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "formats/plane_format.hpp"
+#include "formats/safetensors.hpp"
 #include "gpu/backend.hpp"
 #include "model/moe_traits.hpp"
 #include "storage/expert_cache.hpp"
@@ -45,12 +48,42 @@ public:
         int layer_id = -1;
         int num_embeddings = 0;
         int emb_dim = 0;
-        std::vector<uint8_t> table_q;  // [num_embeddings, emb_dim] E4M3
-        std::vector<float> table_s;    // [num_embeddings, emb_dim / 32]
-        LinearFP8 wkv;                 // [2 * hidden_size, emb_dim]
-        std::vector<float> q_w;        // [hidden_size]
-        std::vector<float> k_w;        // [hidden_size]
+        int n_hash_cols = 1;
+        std::vector<uint8_t> table_q;  // owned copy for synthetic/tiny models
+        std::vector<float> table_s;    // owned copy for synthetic/tiny models
+        const uint8_t* table_q_ptr = nullptr;     // zero-copy mmap ptr for real 1214
+        const uint8_t* table_s_u8_ptr = nullptr;  // zero-copy mmap F8_E8M0 ptr for real 1214
+        LinearFP8 wkv;                 // [2*D, emb_dim] legacy OR [(hc_mult+1)*D, n_hash_cols*head_dim] 1214
+        std::vector<float> q_w;        // [D] legacy OR [hc_mult * D] 1214
+        std::vector<float> k_w;        // [D] legacy OR [hc_mult * D] 1214
         std::vector<uint64_t> hash_multipliers;
+        std::vector<int64_t> primes;   // [n_hash_cols] for 1214
+        std::vector<int64_t> offsets;  // [n_hash_cols] for 1214
+    };
+
+    struct EngramMeta {
+        bool loaded = false;
+        uint32_t vocab_size = 0;
+        uint32_t compressed_vocab_size = 0;
+        uint32_t pad_compressed_id = 0;
+        uint32_t n_engram_layers = 0;
+        uint32_t max_ngram_size = 0;
+        uint32_t n_heads = 0;
+        std::vector<int32_t> token_map;
+    };
+
+    struct PlaneIndexLoc {
+        uint64_t offset = 0;
+        uint64_t w1_bytes = 0;
+        uint64_t w2_bytes = 0;
+        uint64_t w3_bytes = 0;
+    };
+
+    struct PlaneStore {
+        int fd = -1;
+        std::unordered_map<uint32_t, PlaneIndexLoc> index;
+        hv41pl::Codebook cb = hv41pl::default_codebook();
+        ~PlaneStore();
     };
 
     struct LayerWeights {
@@ -69,9 +102,10 @@ public:
         std::vector<float> q_norm;     // [q_lora_rank]
         LinearFP8 wq_b;                // [n_heads * head_dim, q_lora_rank]
         LinearFP8 wkv;                 // [head_dim, D]
+        std::vector<float> kv_norm;    // [head_dim] (optional, used in 1214)
         std::vector<float> attn_sink;  // [n_heads] (optional)
-        LinearFP8 wo_a;                // [o_groups * (o_lora_rank/o_groups), (n_heads/o_groups)*head_dim]
-        LinearFP8 wo_b;                // [D, o_lora_rank]
+        LinearFP8 wo_a;                // [wo_a_out, (n_heads/o_groups)*head_dim]
+        LinearFP8 wo_b;                // [D, wo_a_out]
 
         // Optional Compressor & Indexer
         bool has_compressor = false;
@@ -127,6 +161,19 @@ public:
     bool load_from_safetensors(const std::string& model_dirs,
                                std::string* err = nullptr);
 
+    bool attach_plane_store(const std::string& pl_pack_path,
+                            const std::string& pl_idx_path = "",
+                            const std::string& cb_path = "",
+                            std::string* err = nullptr);
+
+    bool load_engram_meta(const std::string& path, std::string* err = nullptr);
+
+    void set_b2_section_sizes(std::size_t w1_bytes,
+                              std::size_t w2_bytes,
+                              std::size_t w3_bytes);
+
+    void set_expert_cache(storage::ExpertCache* cache) { cache_ = cache; }
+
     void attach_b2_expert(int layer, int expert,
                           std::vector<uint8_t> b2_w1,
                           std::vector<uint8_t> b2_w2,
@@ -166,6 +213,17 @@ private:
     void run_grouped_wo_a(const LinearFP8& wo_a, const float* x, int M, float* out,
                           gpu::StreamKind stream) const;
 
+    bool resolve_fp4_expert_from_index(int layer, int expert,
+                                       const uint8_t*& w1_c, const uint8_t*& w1_s,
+                                       const uint8_t*& w2_c, const uint8_t*& w2_s,
+                                       const uint8_t*& w3_c, const uint8_t*& w3_s) const;
+
+    bool restore_fp4_from_plane(int layer, int expert,
+                                const uint8_t* b2_rec,
+                                std::vector<uint8_t>& c1, std::vector<uint8_t>& s1,
+                                std::vector<uint8_t>& c2, std::vector<uint8_t>& s2,
+                                std::vector<uint8_t>& c3, std::vector<uint8_t>& s3) const;
+
     void run_engram(int engram_idx, const ForwardState& state,
                     const int32_t* token_ids, int seqlen, int start_pos,
                     float* h, gpu::StreamKind stream) const;
@@ -187,6 +245,12 @@ private:
     MoEModelConfig cfg_;
     gpu::ComputeBackend* backend_ = nullptr;
     storage::ExpertCache* cache_ = nullptr;
+    std::unique_ptr<promethevs::fmt::SafetensorsIndex> st_index_;
+    std::unique_ptr<PlaneStore> plane_store_;
+    std::size_t b2_w1_bytes_ = 0;
+    std::size_t b2_w2_bytes_ = 0;
+    std::size_t b2_w3_bytes_ = 0;
+    EngramMeta engram_meta_;
     float expert_skip_threshold_ = 0.0f;
 
     // Precomputed RoPE tables: [max_seq_len, qk_rope_head_dim / 2]

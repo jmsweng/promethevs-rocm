@@ -1,16 +1,27 @@
 // b2pack.cpp -- Pack routed MoE FP4 experts from safetensors into HV41B2PK + index.
 //
+// Supports both DeepSeek-V4.1-Flash-1214 naming:
+//   layers.{L}.ffn.experts.{E}.{w1,w2,w3}.{weight,scale}
+// and legacy test naming:
+//   model.layers.{L}.mlp.experts.{E}.{gate_proj,down_proj,up_proj}.{weight,weight_scale_inv,weight_scale,scale}
+//
 // Usage: b2pack --model-dir <dirs> --out <pack_file> [options]
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "formats/b2_format.hpp"
 #include "formats/safetensors.hpp"
@@ -76,6 +87,48 @@ void* alloc_aligned_4k(size_t bytes) {
     if (::posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
     std::memset(ptr, 0, bytes);
     return ptr;
+}
+
+bool is_fp4_code_dtype(promethevs::fmt::DType dt) {
+    return dt == promethevs::fmt::DType::I8 ||
+           dt == promethevs::fmt::DType::U8 ||
+           dt == promethevs::fmt::DType::F4_E2M1;
+}
+
+bool is_e8m0_scale_dtype(promethevs::fmt::DType dt) {
+    return dt == promethevs::fmt::DType::F8_E8M0 ||
+           dt == promethevs::fmt::DType::U8;
+}
+
+bool find_expert_tensors(const promethevs::fmt::SafetensorsIndex& st,
+                         uint32_t layer, uint32_t exp, uint32_t m,
+                         promethevs::fmt::TensorView& w_view,
+                         promethevs::fmt::TensorView& s_view,
+                         std::string& tried_name) {
+    static const char* kNames1214[3] = {"w1", "w2", "w3"};
+    static const char* kNamesLegacy[3] = {"gate_proj", "down_proj", "up_proj"};
+
+    std::string base1214 = "layers." + std::to_string(layer) +
+                           ".ffn.experts." + std::to_string(exp) + "." + kNames1214[m];
+    tried_name = base1214 + ".weight";
+    w_view = st.get_tensor(tried_name);
+    if (w_view.valid()) {
+        s_view = st.get_tensor(base1214 + ".scale");
+        if (!s_view.valid()) s_view = st.get_tensor(base1214 + ".weight_scale_inv");
+        if (!s_view.valid()) s_view = st.get_tensor(base1214 + ".weight_scale");
+        return true;
+    }
+
+    std::string baseLegacy = "model.layers." + std::to_string(layer) +
+                             ".mlp.experts." + std::to_string(exp) + "." + kNamesLegacy[m];
+    w_view = st.get_tensor(baseLegacy + ".weight");
+    if (w_view.valid()) {
+        s_view = st.get_tensor(baseLegacy + ".weight_scale_inv");
+        if (!s_view.valid()) s_view = st.get_tensor(baseLegacy + ".weight_scale");
+        if (!s_view.valid()) s_view = st.get_tensor(baseLegacy + ".scale");
+        return true;
+    }
+    return false;
 }
 
 void print_usage(const char* prog) {
@@ -169,8 +222,7 @@ int main(int argc, char** argv) {
     }
 
     B2PackHeader* hdr = static_cast<B2PackHeader*>(alloc_aligned_4k(sizeof(B2PackHeader)));
-    uint8_t* rec_buf = static_cast<uint8_t*>(alloc_aligned_4k(rec_bytes));
-    if (!hdr || !rec_buf) {
+    if (!hdr) {
         std::fprintf(stderr, "posix_memalign failed\n");
         ::close(out_fd);
         return 1;
@@ -192,7 +244,6 @@ int main(int argc, char** argv) {
     if (!pwrite_all(out_fd, hdr, sizeof(B2PackHeader), 0)) {
         std::perror("pwrite header");
         std::free(hdr);
-        std::free(rec_buf);
         ::close(out_fd);
         return 1;
     }
@@ -204,75 +255,133 @@ int main(int argc, char** argv) {
     uint64_t total_changed = 0;
     off_t cur_off = sizeof(B2PackHeader);
 
-    const char* proj_names[3] = {"gate_proj", "down_proj", "up_proj"};
     const uint32_t proj_N[3] = {FF, D, FF};
     const uint32_t proj_K[3] = {D, FF, D};
     const size_t proj_bytes[3] = {w1_bytes, w2_bytes, w3_bytes};
 
-    for (uint32_t li = 0; li < num_layers; ++li) {
-        const uint32_t layer = first_layer + li;
-        for (uint32_t exp = 0; exp < num_experts; ++exp) {
-            size_t sec_off = 0;
-            for (uint32_t m = 0; m < 3; ++m) {
-                std::string base = "model.layers." + std::to_string(layer) +
-                                   ".mlp.experts." + std::to_string(exp) + "." + proj_names[m];
-                auto w_view = st.get_tensor(base + ".weight");
-                if (!w_view.valid()) {
-                    std::fprintf(stderr, "Missing tensor: %s.weight\n", base.c_str());
-                    std::free(hdr);
-                    std::free(rec_buf);
-                    ::close(out_fd);
-                    return 1;
-                }
-                const size_t expected_code_bytes =
-                    static_cast<size_t>(proj_N[m]) * (proj_K[m] / 2);
-                if (w_view.nbytes != expected_code_bytes) {
-                    std::fprintf(stderr, "Size mismatch for %s.weight: got %zu, expected %zu\n",
-                                 base.c_str(), w_view.nbytes, expected_code_bytes);
-                    std::free(hdr);
-                    std::free(rec_buf);
-                    ::close(out_fd);
-                    return 1;
-                }
-
-                auto s_view = st.get_tensor(base + ".weight_scale_inv");
-                if (!s_view.valid()) s_view = st.get_tensor(base + ".weight_scale");
-                const uint8_t* scales_ptr = nullptr;
-                const size_t expected_scale_bytes =
-                    static_cast<size_t>(proj_N[m]) * (proj_K[m] / 32);
-                if (s_view.valid() && s_view.nbytes == expected_scale_bytes) {
-                    scales_ptr = s_view.ptr;
-                }
-
-                hv41b2::EncodeStats stats;
-                if (hv41b2::encode_matrix(w_view.ptr, scales_ptr, proj_N[m], proj_K[m],
-                                          layer, exp, m, rec_buf + sec_off, &stats) != 0) {
-                    std::fprintf(stderr, "encode_matrix failed at layer=%u expert=%u m=%u\n",
-                                 layer, exp, m);
-                    std::free(hdr);
-                    std::free(rec_buf);
-                    ::close(out_fd);
-                    return 1;
-                }
-                total_blocks += stats.blocks;
-                total_changed += stats.blocks_changed;
-                sec_off += proj_bytes[m];
-            }
-
-            if (!pwrite_all(out_fd, rec_buf, rec_bytes, cur_off)) {
-                std::perror("pwrite expert record");
-                std::free(hdr);
-                std::free(rec_buf);
-                ::close(out_fd);
-                return 1;
-            }
-
-            entries.push_back(B2IndexEntry{
-                layer, exp, static_cast<uint64_t>(cur_off),
-                w1_bytes, w2_bytes, w3_bytes
-            });
-            cur_off += static_cast<off_t>(rec_bytes);
+    const uint32_t batch_cap = std::min<uint32_t>(num_experts, 32u);
+    std::vector<uint8_t*> batch_bufs(batch_cap, nullptr);
+    for (uint32_t b = 0; b < batch_cap; ++b) {
+        batch_bufs[b] = static_cast<uint8_t*>(alloc_aligned_4k(rec_bytes));
+        if (!batch_bufs[b]) {
+            std::fprintf(stderr, "posix_memalign failed for batch buffer %u\n", b);
+            for (uint32_t k = 0; k < b; ++k) std::free(batch_bufs[k]);
+            std::free(hdr);
+            ::close(out_fd);
+            return 1;
         }
+    }
+
+    const auto t_start = std::chrono::steady_clock::now();
+    bool failed = false;
+
+    for (uint32_t li = 0; li < num_layers && !failed; ++li) {
+        const uint32_t layer = first_layer + li;
+        for (uint32_t exp0 = 0; exp0 < num_experts && !failed; exp0 += batch_cap) {
+            const uint32_t bcnt = std::min<uint32_t>(batch_cap, num_experts - exp0);
+            std::vector<uint64_t> b_blocks(bcnt, 0);
+            std::vector<uint64_t> b_changed(bcnt, 0);
+            std::vector<int> b_err(bcnt, 0);
+
+            // Warm shard lookup sequentially isn't required since SafetensorsIndex is mutex-guarded.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+            for (int bi = 0; bi < static_cast<int>(bcnt); ++bi) {
+                const uint32_t exp = exp0 + static_cast<uint32_t>(bi);
+                uint8_t* rec_buf = batch_bufs[static_cast<size_t>(bi)];
+                size_t sec_off = 0;
+                uint64_t exp_blocks = 0;
+                uint64_t exp_changed = 0;
+
+                for (uint32_t m = 0; m < 3; ++m) {
+                    promethevs::fmt::TensorView w_view, s_view;
+                    std::string tried_name;
+                    if (!find_expert_tensors(st, layer, exp, m, w_view, s_view, tried_name)) {
+                        std::fprintf(stderr, "Missing tensor: %s (and legacy alias)\n", tried_name.c_str());
+                        b_err[static_cast<size_t>(bi)] = 1;
+                        break;
+                    }
+                    if (!is_fp4_code_dtype(w_view.dtype)) {
+                        std::fprintf(stderr, "Unsupported code dtype %s for %s\n",
+                                     promethevs::fmt::dtype_name(w_view.dtype), tried_name.c_str());
+                        b_err[static_cast<size_t>(bi)] = 1;
+                        break;
+                    }
+                    const size_t expected_code_bytes =
+                        static_cast<size_t>(proj_N[m]) * (proj_K[m] / 2);
+                    if (w_view.nbytes != expected_code_bytes) {
+                        std::fprintf(stderr, "Size mismatch for %s: got %zu, expected %zu\n",
+                                     tried_name.c_str(), w_view.nbytes, expected_code_bytes);
+                        b_err[static_cast<size_t>(bi)] = 1;
+                        break;
+                    }
+
+                    const uint8_t* scales_ptr = nullptr;
+                    const size_t expected_scale_bytes =
+                        static_cast<size_t>(proj_N[m]) * (proj_K[m] / 32);
+                    if (s_view.valid() && is_e8m0_scale_dtype(s_view.dtype) &&
+                        s_view.nbytes == expected_scale_bytes) {
+                        scales_ptr = s_view.ptr;
+                    }
+
+                    hv41b2::EncodeStats stats;
+                    if (hv41b2::encode_matrix(w_view.ptr, scales_ptr, proj_N[m], proj_K[m],
+                                              layer, exp, m, rec_buf + sec_off, &stats) != 0) {
+                        std::fprintf(stderr, "encode_matrix failed at layer=%u expert=%u m=%u\n",
+                                     layer, exp, m);
+                        b_err[static_cast<size_t>(bi)] = 1;
+                        break;
+                    }
+                    exp_blocks += stats.blocks;
+                    exp_changed += stats.blocks_changed;
+                    sec_off += proj_bytes[m];
+                }
+
+                b_blocks[static_cast<size_t>(bi)] = exp_blocks;
+                b_changed[static_cast<size_t>(bi)] = exp_changed;
+            }
+
+            for (uint32_t bi = 0; bi < bcnt; ++bi) {
+                if (b_err[bi] != 0) {
+                    failed = true;
+                    break;
+                }
+                const uint32_t exp = exp0 + bi;
+                if (!pwrite_all(out_fd, batch_bufs[bi], rec_bytes, cur_off)) {
+                    std::perror("pwrite expert record");
+                    failed = true;
+                    break;
+                }
+                entries.push_back(B2IndexEntry{
+                    layer, exp, static_cast<uint64_t>(cur_off),
+                    w1_bytes, w2_bytes, w3_bytes
+                });
+                cur_off += static_cast<off_t>(rec_bytes);
+                total_blocks += b_blocks[bi];
+                total_changed += b_changed[bi];
+            }
+        }
+
+        // Release mmap'd safetensors shards for this layer to keep RAM usage bounded.
+        st.release_shards();
+
+        const double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_start).count();
+        const double eta = (li + 1 < num_layers)
+                               ? elapsed * static_cast<double>(num_layers - (li + 1)) / static_cast<double>(li + 1)
+                               : 0.0;
+        std::printf("[b2pack] layer %u/%u (id=%u) done | elapsed=%.1fs eta=%.1fs\n",
+                    li + 1, num_layers, layer, elapsed, eta);
+        std::fflush(stdout);
+    }
+
+    for (uint8_t* p : batch_bufs) std::free(p);
+
+    if (failed) {
+        std::free(hdr);
+        ::close(out_fd);
+        return 1;
     }
 
     if (verify) {
@@ -285,7 +394,6 @@ int main(int argc, char** argv) {
                              e.layer, e.expert);
                 std::free(ver_buf);
                 std::free(hdr);
-                std::free(rec_buf);
                 ::close(out_fd);
                 return 1;
             }
@@ -296,7 +404,6 @@ int main(int argc, char** argv) {
                                  e.layer, e.expert, m);
                     std::free(ver_buf);
                     std::free(hdr);
-                    std::free(rec_buf);
                     ::close(out_fd);
                     return 1;
                 }
@@ -308,7 +415,6 @@ int main(int argc, char** argv) {
                                  e.layer, e.expert, m);
                     std::free(ver_buf);
                     std::free(hdr);
-                    std::free(rec_buf);
                     ::close(out_fd);
                     return 1;
                 }
@@ -319,16 +425,14 @@ int main(int argc, char** argv) {
         std::printf("Verified %zu expert records successfully.\n", entries.size());
     }
 
-    // Write index file.
     int idx_fd = ::open(idx_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (idx_fd < 0) {
         std::perror("open idx_path");
         std::free(hdr);
-        std::free(rec_buf);
         ::close(out_fd);
         return 1;
     }
-    B2IndexHeader ix_hdr;
+    B2IndexHeader ix_hdr{};
     std::memcpy(ix_hdr.magic, "HV41B2IX", 8);
     ix_hdr.version = 1;
     ix_hdr.count = static_cast<uint32_t>(entries.size());
@@ -337,7 +441,6 @@ int main(int argc, char** argv) {
                             sizeof(ix_hdr));
     ::close(idx_fd);
     std::free(hdr);
-    std::free(rec_buf);
     ::close(out_fd);
 
     if (!ix_ok) {

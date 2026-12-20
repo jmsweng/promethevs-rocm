@@ -1,9 +1,14 @@
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -20,6 +25,8 @@
 #include "runtime/lane_scheduler.hpp"
 #include "runtime/state_store.hpp"
 #include "server/http_server.hpp"
+#include "storage/expert_cache.hpp"
+#include "storage/uring_io.hpp"
 #include "tokenizer/hf_tokenizer.hpp"
 
 namespace {
@@ -32,8 +39,15 @@ void signal_handler(int /*sig*/) {
 
 struct ServerArgs {
     std::string model_dir;
+    std::string config_path;
     std::string tokenizer_path;
+    std::string b2_pack_path;
+    std::string plane_pack_path;
+    std::string codebook_path;
+    std::string engram_meta_path;
     std::string state_dir = "./states";
+    double cache_gb = 16.0;
+    int max_seq_len = 4096;
     uint16_t port = 8099;
     int lanes = 5;
     float scf_margin = 0.45f;
@@ -44,13 +58,70 @@ struct ServerArgs {
     bool synthetic_smoke = false;
 };
 
+struct B2PackHeaderDisk {
+    char     magic[8];            // "HV41B2PK"
+    uint32_t version;             // 1
+    uint32_t first_moe_layer;
+    uint32_t num_moe_layers;
+    uint32_t num_experts;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint64_t w1_section_bytes;
+    uint64_t w2_section_bytes;
+    uint64_t w3_section_bytes;
+    uint64_t expert_record_bytes;
+    uint64_t total_records;
+    uint8_t  reserved[4096 - 72];
+};
+
+struct B2IndexHeaderDisk {
+    char     magic[8];  // "HV41B2IX"
+    uint32_t version;   // 1
+    uint32_t count;
+};
+
+struct B2IndexEntryDisk {
+    uint32_t layer;
+    uint32_t expert;
+    uint64_t offset;
+    uint64_t w1_bytes;
+    uint64_t w2_bytes;
+    uint64_t w3_bytes;
+};
+
+bool pread_all(int fd, void* buf, std::size_t len, off_t offset) {
+    auto* p = static_cast<uint8_t*>(buf);
+    std::size_t got = 0;
+    while (got < len) {
+        const ssize_t r = ::pread(fd, p + got, len - got, offset + static_cast<off_t>(got));
+        if (r <= 0) return false;
+        got += static_cast<std::size_t>(r);
+    }
+    return true;
+}
+
+std::string first_dir_of(const std::string& dirs) {
+    std::string d = dirs;
+    const std::size_t semi = d.find(';');
+    if (semi != std::string::npos) d = d.substr(0, semi);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    return d;
+}
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
         "\n"
         "Options:\n"
         "  --model-dir <dirs>      Semicolon-separated safetensors directories\n"
+        "  --config <path>         Path to config.json (auto-detected from --model-dir)\n"
         "  --tokenizer <path>      Path to HuggingFace tokenizer.json\n"
+        "  --b2-pack <path>        Path to HV41B2PK expert pack (enables io_uring ExpertCache)\n"
+        "  --plane-pack <path>     Path to HV41PLPK correction plane pack\n"
+        "  --codebook <path>       Path to HV41CB02 plane codebook (auto beside --plane-pack)\n"
+        "  --engram-meta <path>    Path to HV41ENG2 engram_meta.bin\n"
+        "  --cache-gb <F>          DRAM expert cache size in GiB (default: 16.0)\n"
+        "  --max-seq-len <N>       Max sequence length for KV cache (default: 4096)\n"
         "  --state-dir <dir>       Directory for .hvst state snapshots (default: ./states)\n"
         "  --port <N>              Loopback HTTP listen port (default: 8099)\n"
         "  --lanes <N>             Number of speculative lanes (default: 5)\n"
@@ -73,8 +144,22 @@ bool parse_args(int argc, char** argv, ServerArgs& args, bool& show_help) {
             return true;
         } else if (a == "--model-dir" && i + 1 < argc) {
             args.model_dir = argv[++i];
+        } else if (a == "--config" && i + 1 < argc) {
+            args.config_path = argv[++i];
         } else if (a == "--tokenizer" && i + 1 < argc) {
             args.tokenizer_path = argv[++i];
+        } else if (a == "--b2-pack" && i + 1 < argc) {
+            args.b2_pack_path = argv[++i];
+        } else if (a == "--plane-pack" && i + 1 < argc) {
+            args.plane_pack_path = argv[++i];
+        } else if (a == "--codebook" && i + 1 < argc) {
+            args.codebook_path = argv[++i];
+        } else if (a == "--engram-meta" && i + 1 < argc) {
+            args.engram_meta_path = argv[++i];
+        } else if (a == "--cache-gb" && i + 1 < argc) {
+            args.cache_gb = std::strtod(argv[++i], nullptr);
+        } else if (a == "--max-seq-len" && i + 1 < argc) {
+            args.max_seq_len = std::atoi(argv[++i]);
         } else if (a == "--state-dir" && i + 1 < argc) {
             args.state_dir = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
@@ -186,13 +271,153 @@ int main(int argc, char** argv) {
 #endif
     std::fprintf(stderr, "[promethevs-server] backend=%s\n", backend->name());
 
-    // 2. Initialize model
+    // 2. Load config (auto-detect config.json or inference/config.json from --model-dir)
     promethevs::model::MoEModelConfig cfg = args.synthetic_smoke
                                                 ? make_synthetic_smoke_config()
-                                                : promethevs::model::MoEModelConfig::deepseek_v41_flash_1017();
+                                                : promethevs::model::MoEModelConfig::deepseek_v41_flash_1214();
+    if (!args.synthetic_smoke) {
+        std::string cfg_path = args.config_path;
+        if (cfg_path.empty() && !args.model_dir.empty()) {
+            const std::string fd = first_dir_of(args.model_dir);
+            if (std::filesystem::exists(fd + "/config.json")) {
+                cfg_path = fd + "/config.json";
+            } else if (std::filesystem::exists(fd + "/inference/config.json")) {
+                cfg_path = fd + "/inference/config.json";
+            }
+        }
+        if (!cfg_path.empty()) {
+            std::ifstream cf(cfg_path);
+            if (cf.is_open()) {
+                std::stringstream ss;
+                ss << cf.rdbuf();
+                cfg = promethevs::model::MoEModelConfig::from_json(ss.str());
+                std::fprintf(stderr, "[promethevs-server] loaded config from %s (L=%d, E=%d, D=%d, FF=%d)\n",
+                             cfg_path.c_str(), cfg.n_layers, cfg.n_routed_experts,
+                             cfg.hidden_size, cfg.moe_intermediate_size);
+            }
+        }
+        if (args.max_seq_len > 0) {
+            cfg.max_seq_len = args.max_seq_len;
+        }
+    }
 
-    auto model = std::make_unique<promethevs::model::DeepSeekV41Model>(cfg, backend.get(), nullptr);
+    // 3. Optional io_uring ExpertCache from --b2-pack
+    int b2_fd = -1;
+    std::unique_ptr<promethevs::storage::UringReader> uring_reader;
+    std::unique_ptr<promethevs::storage::ExpertCache> expert_cache;
+    std::size_t b2_w1_sec = 0, b2_w2_sec = 0, b2_w3_sec = 0;
+
+    if (!args.b2_pack_path.empty()) {
+        b2_fd = ::open(args.b2_pack_path.c_str(), O_RDONLY | O_DIRECT);
+        if (b2_fd < 0) {
+            // Fallback without O_DIRECT (e.g., tmpfs in tests)
+            b2_fd = ::open(args.b2_pack_path.c_str(), O_RDONLY);
+        }
+        if (b2_fd < 0) {
+            std::fprintf(stderr, "[promethevs-server] error: failed to open --b2-pack %s\n",
+                         args.b2_pack_path.c_str());
+            return 1;
+        }
+        B2PackHeaderDisk hdr{};
+        if (!pread_all(b2_fd, &hdr, sizeof(hdr), 0) || std::memcmp(hdr.magic, "HV41B2PK", 8) != 0) {
+            std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2PK header in %s\n",
+                         args.b2_pack_path.c_str());
+            ::close(b2_fd);
+            return 1;
+        }
+        b2_w1_sec = static_cast<std::size_t>(hdr.w1_section_bytes);
+        b2_w2_sec = static_cast<std::size_t>(hdr.w2_section_bytes);
+        b2_w3_sec = static_cast<std::size_t>(hdr.w3_section_bytes);
+
+        const std::string idx_path = args.b2_pack_path + ".idx";
+        int ix_fd = ::open(idx_path.c_str(), O_RDONLY);
+        if (ix_fd < 0) {
+            std::fprintf(stderr, "[promethevs-server] error: failed to open %s\n", idx_path.c_str());
+            ::close(b2_fd);
+            return 1;
+        }
+        B2IndexHeaderDisk ix_hdr{};
+        if (!pread_all(ix_fd, &ix_hdr, sizeof(ix_hdr), 0) ||
+            std::memcmp(ix_hdr.magic, "HV41B2IX", 8) != 0) {
+            std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2IX header in %s\n", idx_path.c_str());
+            ::close(ix_fd);
+            ::close(b2_fd);
+            return 1;
+        }
+        std::vector<B2IndexEntryDisk> entries(ix_hdr.count);
+        if (ix_hdr.count > 0 &&
+            !pread_all(ix_fd, entries.data(),
+                       entries.size() * sizeof(B2IndexEntryDisk), sizeof(ix_hdr))) {
+            std::fprintf(stderr, "[promethevs-server] error: failed to read %s\n", idx_path.c_str());
+            ::close(ix_fd);
+            ::close(b2_fd);
+            return 1;
+        }
+        ::close(ix_fd);
+
+        const std::size_t cap_bytes = static_cast<std::size_t>(
+            std::max(0.25, args.cache_gb) * 1024.0 * 1024.0 * 1024.0);
+        uring_reader = std::make_unique<promethevs::storage::UringReader>(32);
+        expert_cache = std::make_unique<promethevs::storage::ExpertCache>(
+            cap_bytes, uring_reader.get());
+        for (const auto& e : entries) {
+            expert_cache->register_location(
+                static_cast<uint16_t>(e.layer),
+                static_cast<uint16_t>(e.expert),
+                b2_fd, e.offset,
+                static_cast<std::size_t>(hdr.expert_record_bytes),
+                true);
+        }
+        std::fprintf(stderr, "[promethevs-server] ExpertCache ready: %zu b2 experts, %.2f GiB cap\n",
+                     entries.size(), args.cache_gb);
+    }
+
+    // 4. Initialize model
+    auto model = std::make_unique<promethevs::model::DeepSeekV41Model>(
+        cfg, backend.get(), expert_cache.get());
     model->set_expert_skip(args.expert_skip);
+    if (b2_w1_sec > 0) {
+        model->set_b2_section_sizes(b2_w1_sec, b2_w2_sec, b2_w3_sec);
+    }
+
+    // Attach optional plv1 correction plane store
+    if (!args.plane_pack_path.empty()) {
+        std::string cb_path = args.codebook_path;
+        if (cb_path.empty()) {
+            const auto dir = std::filesystem::path(args.plane_pack_path).parent_path();
+            const auto cand = dir / "plane_codebook.bin";
+            if (std::filesystem::exists(cand)) cb_path = cand.string();
+        }
+        std::string err;
+        if (!model->attach_plane_store(args.plane_pack_path, "", cb_path, &err)) {
+            std::fprintf(stderr, "[promethevs-server] error attaching plane store: %s\n", err.c_str());
+            if (b2_fd >= 0) ::close(b2_fd);
+            return 1;
+        }
+        std::fprintf(stderr, "[promethevs-server] attached plane store %s (codebook=%s)\n",
+                     args.plane_pack_path.c_str(), cb_path.empty() ? "default" : cb_path.c_str());
+    }
+
+    // Load optional engram_meta.bin (auto-detect beside --b2-pack or --model-dir)
+    if (!args.synthetic_smoke) {
+        std::string em_path = args.engram_meta_path;
+        if (em_path.empty() && !args.b2_pack_path.empty()) {
+            const auto cand = std::filesystem::path(args.b2_pack_path).parent_path() / "engram_meta.bin";
+            if (std::filesystem::exists(cand)) em_path = cand.string();
+        }
+        if (em_path.empty() && !args.model_dir.empty()) {
+            const std::string cand = first_dir_of(args.model_dir) + "/engram_meta.bin";
+            if (std::filesystem::exists(cand)) em_path = cand;
+        }
+        if (!em_path.empty()) {
+            std::string err;
+            if (!model->load_engram_meta(em_path, &err)) {
+                std::fprintf(stderr, "[promethevs-server] warning: %s\n", err.c_str());
+            } else {
+                std::fprintf(stderr, "[promethevs-server] loaded engram_meta %s\n", em_path.c_str());
+            }
+        }
+    }
 
     if (args.synthetic_smoke) {
         model->init_synthetic_weights(42);
@@ -203,25 +428,34 @@ int main(int argc, char** argv) {
         if (!model->load_from_safetensors(args.model_dir, &err)) {
             std::fprintf(stderr, "[promethevs-server] failed to load model from '%s': %s\n",
                          args.model_dir.c_str(), err.c_str());
+            if (b2_fd >= 0) ::close(b2_fd);
             return 1;
         }
     } else {
         std::fprintf(stderr, "[promethevs-server] error: specify --model-dir or --synthetic-smoke\n");
+        if (b2_fd >= 0) ::close(b2_fd);
         return 1;
     }
 
-    // 3. Initialize tokenizer
+    // 5. Initialize tokenizer (auto-detect from --model-dir)
     promethevs::tokenizer::HfTokenizer tokenizer;
     bool has_tokenizer = false;
-    if (!args.tokenizer_path.empty()) {
-        has_tokenizer = tokenizer.load_file(args.tokenizer_path);
+    std::string tok_path = args.tokenizer_path;
+    if (tok_path.empty() && !args.model_dir.empty()) {
+        const std::string cand = first_dir_of(args.model_dir) + "/tokenizer.json";
+        if (std::filesystem::exists(cand)) tok_path = cand;
+    }
+    if (!tok_path.empty()) {
+        has_tokenizer = tokenizer.load_file(tok_path);
         if (!has_tokenizer) {
             std::fprintf(stderr, "[promethevs-server] warning: failed to load tokenizer '%s'\n",
-                         args.tokenizer_path.c_str());
+                         tok_path.c_str());
+        } else {
+            std::fprintf(stderr, "[promethevs-server] loaded tokenizer %s\n", tok_path.c_str());
         }
     }
 
-    // 4. Initialize scheduler & state store
+    // 6. Initialize scheduler & state store
     promethevs::runtime::SchedulerConfig sched_cfg;
     sched_cfg.num_lanes = args.lanes;
     sched_cfg.expert_skip = args.expert_skip;
@@ -242,7 +476,7 @@ int main(int argc, char** argv) {
     const int32_t eos_id = has_tokenizer ? tokenizer.eos_id() : -1;
     std::mutex engine_mu;
 
-    // 5. Wire EngineCallbacks
+    // 7. Wire EngineCallbacks
     promethevs::server::EngineCallbacks callbacks;
     callbacks.health_fn = [&]() -> std::string {
         return std::string("{\"status\":\"ok\",\"backend\":\"") + backend->name() +
@@ -372,11 +606,12 @@ int main(int argc, char** argv) {
         return std::string(buf);
     };
 
-    // 6. Start HTTP server
+    // 8. Start HTTP server
     promethevs::server::HttpServer server(args.port, std::move(callbacks));
     if (!server.start()) {
         std::fprintf(stderr, "[promethevs-server] failed to bind 127.0.0.1:%u\n",
                      static_cast<unsigned>(args.port));
+        if (b2_fd >= 0) ::close(b2_fd);
         return 1;
     }
 
@@ -389,5 +624,6 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[promethevs-server] shutting down...\n");
     server.stop();
+    if (b2_fd >= 0) ::close(b2_fd);
     return 0;
 }

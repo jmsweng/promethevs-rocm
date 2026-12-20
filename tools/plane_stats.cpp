@@ -1,4 +1,5 @@
-// plane_stats.cpp -- Learn a 15x15x7 offset codebook from FP4 experts + b2 records.
+// plane_stats.cpp -- Learn a 15x15x7 margin-indexed offset codebook (HV41CB02)
+// compatible with hv41pl::Codebook from FP4 experts + paired b2v1 records.
 //
 // Usage: plane_stats --model-dir <dirs> --b2-pack <pack> --b2-index <idx> --out <cb>
 
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "formats/b2_format.hpp"
+#include "formats/plane_format.hpp"
 #include "formats/safetensors.hpp"
 
 namespace {
@@ -50,12 +53,11 @@ struct B2IndexEntry {
     uint64_t w3_bytes;
 };
 
-struct CodebookFile {
-    char     magic[8];          // "HV41CB01"
-    uint32_t version;           // 1
-    uint32_t samples_used;
-    uint64_t counts[15][15][7]; // [prev_rq_gi][curr_rq_gi][delta + 3] for delta in [-3..+3]
-    int8_t   top3[15][15][3];   // top 3 offsets in [-3..+3] (0 if none)
+struct CodebookDisk {
+    char             magic[8];      // "HV41CB02"
+    uint32_t         version;       // 2
+    uint32_t         samples_used;
+    hv41pl::Codebook cb;            // exact 15x15x7 int8_t top7[a][b][7]
 };
 
 bool pread_all(int fd, void* buf, size_t len, off_t offset) {
@@ -80,6 +82,22 @@ bool pwrite_all(int fd, const void* buf, size_t len, off_t offset) {
     return true;
 }
 
+promethevs::fmt::TensorView find_weight_tensor(const promethevs::fmt::SafetensorsIndex& st,
+                                               uint32_t layer, uint32_t exp, uint32_t m,
+                                               std::string& tried_name) {
+    static const char* kNames1214[3] = {"w1", "w2", "w3"};
+    static const char* kNamesLegacy[3] = {"gate_proj", "down_proj", "up_proj"};
+
+    tried_name = "layers." + std::to_string(layer) +
+                 ".ffn.experts." + std::to_string(exp) + "." + kNames1214[m] + ".weight";
+    auto tv = st.get_tensor(tried_name);
+    if (tv.valid()) return tv;
+
+    std::string legacy = "model.layers." + std::to_string(layer) +
+                         ".mlp.experts." + std::to_string(exp) + "." + kNamesLegacy[m] + ".weight";
+    return st.get_tensor(legacy);
+}
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s --model-dir <dirs> --b2-pack <pack> --out <codebook> [options]\n"
@@ -88,7 +106,7 @@ void print_usage(const char* prog) {
         "  --model-dir <dirs>     Semicolon-separated safetensors directories\n"
         "  --b2-pack <path>       Input HV41B2PK pack file\n"
         "  --b2-index <path>      Input HV41B2IX index file (default: <b2-pack>.idx)\n"
-        "  --out <path>           Output 15x15x7 codebook file\n"
+        "  --out <path>           Output HV41CB02 15x15x7 codebook file\n"
         "  --samples <N>          Max number of expert records to sample (default: 64)\n"
         "  --help                 Show this help message\n",
         prog);
@@ -188,11 +206,10 @@ int main(int argc, char** argv) {
     }
     uint8_t* rec_buf = static_cast<uint8_t*>(raw_rec);
 
-    CodebookFile cb{};
-    std::memcpy(cb.magic, "HV41CB01", 8);
-    cb.version = 1;
+    // counts[a][b][delta + 14] for margins a,b in [0..14] and delta in [-14..+14].
+    static uint64_t counts[15][15][29] = {};
+    std::memset(counts, 0, sizeof(counts));
 
-    const char* proj_names[3] = {"gate_proj", "down_proj", "up_proj"};
     const uint32_t D = hdr.hidden_size;
     const uint32_t FF = hdr.intermediate_size;
     const uint32_t proj_N[3] = {FF, D, FF};
@@ -201,9 +218,7 @@ int main(int argc, char** argv) {
         hdr.w1_section_bytes, hdr.w2_section_bytes, hdr.w3_section_bytes
     };
 
-    std::vector<uint8_t> rq_codes;
     uint32_t used = 0;
-
     for (size_t idx = 0; idx < entries.size() && used < nsamples; idx += stride, ++used) {
         const auto& e = entries[idx];
         if (!pread_all(b2_fd, rec_buf, hdr.expert_record_bytes, static_cast<off_t>(e.offset))) {
@@ -215,87 +230,121 @@ int main(int argc, char** argv) {
 
         size_t sec_off = 0;
         for (uint32_t m = 0; m < 3; ++m) {
-            std::string tname = "model.layers." + std::to_string(e.layer) +
-                                ".mlp.experts." + std::to_string(e.expert) + "." +
-                                proj_names[m] + ".weight";
-            auto orig = st.get_tensor(tname);
+            std::string tried_name;
+            auto orig = find_weight_tensor(st, e.layer, e.expert, m, tried_name);
             if (!orig.valid()) {
-                std::fprintf(stderr, "Missing tensor: %s\n", tname.c_str());
+                std::fprintf(stderr, "Missing tensor: %s (and legacy alias)\n", tried_name.c_str());
                 std::free(rec_buf);
                 ::close(b2_fd);
                 return 1;
             }
-            const size_t nbytes = static_cast<size_t>(proj_N[m]) * (proj_K[m] / 2);
-            rq_codes.resize(nbytes);
-            if (hv41b2::decode_matrix(rec_buf + sec_off, proj_bytes[m], proj_N[m], proj_K[m],
-                                      rq_codes.data(), nullptr) != 0) {
-                std::fprintf(stderr, "decode_matrix failed at layer=%u expert=%u m=%u\n",
-                             e.layer, e.expert, m);
-                std::free(rec_buf);
-                ::close(b2_fd);
-                return 1;
-            }
+            const uint32_t N = proj_N[m];
+            const uint32_t K = proj_K[m];
+            const uint32_t ngroups = N / 8;
+            const uint32_t ncb = K / 32;
+            const size_t kh = K / 2;
+            const uint8_t* b2sec = rec_buf + sec_off;
+            const uint8_t* b2meta_base = b2sec + hv41b2::code_bytes(N, K);
 
-            const uint32_t rows = proj_N[m];
-            const size_t kh = proj_K[m] / 2;
-
-            #pragma omp parallel
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
             {
-                uint64_t local_counts[15][15][7] = {};
-                #pragma omp for schedule(static) nowait
-                for (long r = 0; r < static_cast<long>(rows); ++r) {
-                    const uint8_t* o_row = orig.ptr + static_cast<size_t>(r) * kh;
-                    const uint8_t* q_row = rq_codes.data() + static_cast<size_t>(r) * kh;
-                    int prev_gi = 7;  // start each row with zero grid context
-                    for (size_t c = 0; c < kh; ++c) {
-                        const uint8_t ob = o_row[c];
-                        const uint8_t qb = q_row[c];
-                        const int o0 = hv41rq::CGIDX[ob & 0xFu];
-                        const int q0 = hv41rq::CGIDX[qb & 0xFu];
-                        const int d0 = o0 - q0;
-                        if (d0 >= -3 && d0 <= 3) {
-                            ++local_counts[prev_gi][q0][d0 + 3];
-                        }
-                        prev_gi = q0;
+                uint64_t local_counts[15][15][29] = {};
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for (long g = 0; g < static_cast<long>(ngroups); ++g) {
+                    for (uint32_t cb_idx = 0; cb_idx < ncb; ++cb_idx) {
+                        const uint32_t t = static_cast<uint32_t>(g) * ncb + cb_idx;
+                        const uint8_t* b2_ctile = b2sec + static_cast<size_t>(t) * hv41b2::CODES_PER_TILE;
+                        const uint8_t* b2_mtile = b2meta_base + static_cast<size_t>(t) * hv41b2::META_PER_TILE;
 
-                        const int o1 = hv41rq::CGIDX[ob >> 4];
-                        const int q1 = hv41rq::CGIDX[qb >> 4];
-                        const int d1 = o1 - q1;
-                        if (d1 >= -3 && d1 <= 3) {
-                            ++local_counts[prev_gi][q1][d1 + 3];
+                        uint32_t ranks[8];
+                        hv41b2::unpack_ranks(b2_mtile, ranks);
+                        for (uint32_t r = 0; r < 8; ++r) {
+                            const uint32_t rk = ranks[r];
+                            if (rk >= hv41b2::NSUB) continue;
+                            const uint16_t* gi = hv41b2::g_subsets.gi[rk];
+
+                            uint8_t levels[32];
+                            hv41b2::unpack_levels(b2_ctile + r * 8, levels);
+
+                            const uint32_t row = static_cast<uint32_t>(g) * 8 + r;
+                            const uint8_t* srow = orig.ptr + static_cast<size_t>(row) * kh +
+                                                  static_cast<size_t>(cb_idx) * 16;
+
+                            for (int i = 0; i < 16; ++i) {
+                                const uint8_t byte = srow[i];
+                                const int g_targets[2] = {
+                                    hv41rq::CGIDX[byte & 0xFu],
+                                    hv41rq::CGIDX[byte >> 4]
+                                };
+                                for (int s = 0; s < 2; ++s) {
+                                    const int lv = levels[2 * i + s];
+                                    const int c_g = static_cast<int>(gi[lv]);
+                                    const int lo = (lv == 0) ? 0 : static_cast<int>(gi[lv - 1]) + 1;
+                                    const int hi = (lv == 3) ? 14 : static_cast<int>(gi[lv + 1]) - 1;
+                                    const int a = c_g - lo;
+                                    const int b = hi - c_g;
+                                    const int delta = g_targets[s] - c_g;
+                                    if (a >= 0 && a < 15 && b >= 0 && b < 15 &&
+                                        delta >= -a && delta <= b) {
+                                        ++local_counts[a][b][delta + 14];
+                                    }
+                                }
+                            }
                         }
-                        prev_gi = q1;
                     }
                 }
-                #pragma omp critical
+#ifdef _OPENMP
+#pragma omp critical
+#endif
                 {
                     for (int a = 0; a < 15; ++a)
                         for (int b = 0; b < 15; ++b)
-                            for (int d = 0; d < 7; ++d)
-                                cb.counts[a][b][d] += local_counts[a][b][d];
+                            for (int d = 0; d < 29; ++d)
+                                counts[a][b][d] += local_counts[a][b][d];
                 }
             }
             sec_off += proj_bytes[m];
         }
+
+        if ((used + 1) % 8 == 0) {
+            st.release_shards();
+        }
     }
 
-    cb.samples_used = used;
+    st.release_shards();
     std::free(rec_buf);
     ::close(b2_fd);
 
-    // Derive top-3 non-zero offsets for each (prev_rq_gi, curr_rq_gi) pair.
+    CodebookDisk disk{};
+    std::memcpy(disk.magic, "HV41CB02", 8);
+    disk.version = 2;
+    disk.samples_used = used;
+
     for (int a = 0; a < 15; ++a) {
         for (int b = 0; b < 15; ++b) {
-            std::array<std::pair<uint64_t, int8_t>, 6> cands{};
+            std::array<std::pair<uint64_t, int8_t>, 29> cands{};
             int n = 0;
-            for (int d = -3; d <= 3; ++d) {
-                if (d == 0) continue;
-                cands[n++] = {cb.counts[a][b][d + 3], static_cast<int8_t>(d)};
+            for (int d = -a; d <= b; ++d) {
+                cands[n++] = {counts[a][b][d + 14], static_cast<int8_t>(d)};
             }
-            std::sort(cands.begin(), cands.end(),
-                      [](const auto& x, const auto& y) { return x.first > y.first; });
-            for (int k = 0; k < 3; ++k) {
-                cb.top3[a][b][k] = (cands[k].first > 0) ? cands[k].second : 0;
+            std::sort(cands.begin(), cands.begin() + n,
+                      [](const auto& x, const auto& y) {
+                          if (x.first != y.first) return x.first > y.first;
+                          const int ax = std::abs(static_cast<int>(x.second));
+                          const int ay = std::abs(static_cast<int>(y.second));
+                          if (ax != ay) return ax < ay;
+                          return x.second > y.second;
+                      });
+            int k = 0;
+            for (; k < n && k < 7; ++k) {
+                disk.cb.top7[a][b][k] = cands[k].second;
+            }
+            for (; k < 7; ++k) {
+                disk.cb.top7[a][b][k] = 99;
             }
         }
     }
@@ -305,13 +354,14 @@ int main(int argc, char** argv) {
         std::perror("open out_path");
         return 1;
     }
-    bool ok = pwrite_all(out_fd, &cb, sizeof(cb), 0);
+    bool ok = pwrite_all(out_fd, &disk, sizeof(disk), 0);
     ::close(out_fd);
     if (!ok) {
         std::perror("pwrite codebook");
         return 1;
     }
 
-    std::printf("Learned 15x15x7 codebook from %u expert samples -> %s\n", used, out_path.c_str());
+    std::printf("Learned HV41CB02 15x15x7 codebook from %u expert samples -> %s\n",
+                used, out_path.c_str());
     return 0;
 }

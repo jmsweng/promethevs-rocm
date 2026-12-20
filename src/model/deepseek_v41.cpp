@@ -1,5 +1,8 @@
 #include "model/deepseek_v41.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -14,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "formats/b2_format.hpp"
 #include "formats/e2m1_e4m3.hpp"
 #include "formats/safetensors.hpp"
 
@@ -75,19 +79,71 @@ inline float swiglu_scalar(float gate, float up, float limit) {
 }
 
 inline void matmul_f32_nt(const float* a, const float* w, int M, int N, int K, float* out) {
-    for (int m = 0; m < M; ++m) {
-        const float* am = a + static_cast<std::size_t>(m) * K;
-        float* om = out + static_cast<std::size_t>(m) * N;
-        for (int n = 0; n < N; ++n) {
-            const float* wn = w + static_cast<std::size_t>(n) * K;
-            double acc = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (static_cast<long long>(M) * N >= 1024)
+#endif
+    for (int n = 0; n < N; ++n) {
+        const float* wn = w + static_cast<std::size_t>(n) * K;
+        for (int m = 0; m < M; ++m) {
+            const float* am = a + static_cast<std::size_t>(m) * K;
+            float acc = 0.0f;
             for (int k = 0; k < K; ++k) {
-                acc += static_cast<double>(am[k]) * static_cast<double>(wn[k]);
+                acc += am[k] * wn[k];
             }
-            om[n] = static_cast<float>(acc);
+            out[static_cast<std::size_t>(m) * N + n] = acc;
         }
     }
 }
+
+namespace pl_disk {
+
+struct PlaneIndexHeader {
+    char     magic[8];  // "HV41PLIX"
+    uint32_t version;   // 1
+    uint32_t count;
+};
+
+struct PlaneIndexEntry {
+    uint32_t layer;
+    uint32_t expert;
+    uint64_t offset;
+    uint64_t w1_bytes;
+    uint64_t w2_bytes;
+    uint64_t w3_bytes;
+};
+
+struct CodebookDisk {
+    char             magic[8];      // "HV41CB02"
+    uint32_t         version;       // 2
+    uint32_t         samples_used;
+    hv41pl::Codebook cb;
+};
+
+bool pread_all(int fd, void* buf, std::size_t len, off_t offset) {
+    auto* p = static_cast<uint8_t*>(buf);
+    std::size_t got = 0;
+    while (got < len) {
+        const ssize_t r = ::pread(fd, p + got, len - got, offset + static_cast<off_t>(got));
+        if (r <= 0) return false;
+        got += static_cast<std::size_t>(r);
+    }
+    return true;
+}
+
+bool validate_codebook(const hv41pl::Codebook& cb) {
+    for (int a = 0; a < 15; ++a) {
+        for (int b = 0; b < 15; ++b) {
+            for (int k = 0; k < 7; ++k) {
+                const int8_t off = cb.top7[a][b][k];
+                if (off == 99) continue;
+                if (off < -a || off > b) return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace pl_disk
 
 bool read_tensor_f32(const promethevs::fmt::SafetensorsIndex& idx,
                      const std::string& name,
@@ -166,6 +222,7 @@ bool read_fp4_expert(const promethevs::fmt::SafetensorsIndex& idx,
         auto tc = idx.get_tensor(prefix + "." + wname + ".weight");
         auto ts = idx.get_tensor(prefix + "." + wname + ".scale");
         if (!ts.valid()) ts = idx.get_tensor(prefix + "." + wname + ".weight_scale_inv");
+        if (!ts.valid()) ts = idx.get_tensor(prefix + "." + wname + ".weight_scale");
         if (!tc.valid() || !ts.valid()) return false;
         codes.assign(tc.ptr, tc.ptr + tc.nbytes);
         scales.assign(ts.ptr, ts.ptr + ts.nbytes);
@@ -174,6 +231,19 @@ bool read_fp4_expert(const promethevs::fmt::SafetensorsIndex& idx,
     return load_pair("w1", exp.w1_c, exp.w1_s) &&
            load_pair("w2", exp.w2_c, exp.w2_s) &&
            load_pair("w3", exp.w3_c, exp.w3_s);
+}
+
+bool read_linear_fp8_any(const promethevs::fmt::SafetensorsIndex& idx,
+                         const std::string& prefix,
+                         DeepSeekV41Model::LinearFP8& out,
+                         bool required = true) {
+    auto tv = idx.get_tensor(prefix + ".weight");
+    if (!tv.valid()) return !required;
+    if (tv.shape.size() != 2) return false;
+    return read_linear_fp8(idx, prefix,
+                           static_cast<int>(tv.shape[0]),
+                           static_cast<int>(tv.shape[1]),
+                           out, required);
 }
 
 void make_synthetic_linear(DeepSeekV41Model::LinearFP8& lin, int N, int K, uint64_t& rng, float scale = 0.05f) {
@@ -208,12 +278,25 @@ void make_synthetic_fp4_expert(DeepSeekV41Model::FP4Expert& exp, int D, int FF, 
 
 }  // namespace
 
+DeepSeekV41Model::PlaneStore::~PlaneStore() {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
 DeepSeekV41Model::DeepSeekV41Model(MoEModelConfig cfg,
                                    gpu::ComputeBackend* backend,
                                    storage::ExpertCache* cache)
     : cfg_(std::move(cfg)), backend_(backend), cache_(cache) {
     if (!backend_) {
         throw std::invalid_argument("DeepSeekV41Model: backend must not be null");
+    }
+    if (cfg_.hidden_size % 32 == 0 && cfg_.moe_intermediate_size % 32 == 0 &&
+        cfg_.hidden_size % 8 == 0 && cfg_.moe_intermediate_size % 8 == 0) {
+        b2_w1_bytes_ = hv41b2::section_bytes(cfg_.moe_intermediate_size, cfg_.hidden_size);
+        b2_w2_bytes_ = hv41b2::section_bytes(cfg_.hidden_size, cfg_.moe_intermediate_size);
+        b2_w3_bytes_ = hv41b2::section_bytes(cfg_.moe_intermediate_size, cfg_.hidden_size);
     }
     layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
     mtp_layers_.resize(static_cast<std::size_t>(std::max(1, cfg_.n_mtp_layers)));
@@ -228,6 +311,138 @@ DeepSeekV41Model::DeepSeekV41Model(MoEModelConfig cfg,
     }
     precompute_yarn_rope();
     init_engram_hash();
+}
+
+void DeepSeekV41Model::set_b2_section_sizes(std::size_t w1_bytes,
+                                            std::size_t w2_bytes,
+                                            std::size_t w3_bytes) {
+    b2_w1_bytes_ = w1_bytes;
+    b2_w2_bytes_ = w2_bytes;
+    b2_w3_bytes_ = w3_bytes;
+}
+
+bool DeepSeekV41Model::attach_plane_store(const std::string& pl_pack_path,
+                                          const std::string& pl_idx_path,
+                                          const std::string& cb_path,
+                                          std::string* err) {
+    const std::string idx_p = pl_idx_path.empty() ? (pl_pack_path + ".idx") : pl_idx_path;
+    auto ps = std::make_unique<PlaneStore>();
+    ps->fd = ::open(pl_pack_path.c_str(), O_RDONLY);
+    if (ps->fd < 0) {
+        if (err) *err = "Failed to open plane pack: " + pl_pack_path;
+        return false;
+    }
+
+    int ix_fd = ::open(idx_p.c_str(), O_RDONLY);
+    if (ix_fd < 0) {
+        if (err) *err = "Failed to open plane index: " + idx_p;
+        return false;
+    }
+    pl_disk::PlaneIndexHeader hdr{};
+    if (!pl_disk::pread_all(ix_fd, &hdr, sizeof(hdr), 0) ||
+        std::memcmp(hdr.magic, "HV41PLIX", 8) != 0) {
+        ::close(ix_fd);
+        if (err) *err = "Invalid HV41PLIX header: " + idx_p;
+        return false;
+    }
+    std::vector<pl_disk::PlaneIndexEntry> entries(hdr.count);
+    if (hdr.count > 0 &&
+        !pl_disk::pread_all(ix_fd, entries.data(),
+                            entries.size() * sizeof(pl_disk::PlaneIndexEntry), sizeof(hdr))) {
+        ::close(ix_fd);
+        if (err) *err = "Failed to read HV41PLIX entries: " + idx_p;
+        return false;
+    }
+    ::close(ix_fd);
+
+    ps->index.reserve(entries.size());
+    for (const auto& e : entries) {
+        const uint32_t key = storage::make_key(static_cast<uint16_t>(e.layer),
+                                               static_cast<uint16_t>(e.expert));
+        ps->index[key] = PlaneIndexLoc{e.offset, e.w1_bytes, e.w2_bytes, e.w3_bytes};
+    }
+
+    if (!cb_path.empty()) {
+        int cb_fd = ::open(cb_path.c_str(), O_RDONLY);
+        if (cb_fd >= 0) {
+            pl_disk::CodebookDisk disk{};
+            if (pl_disk::pread_all(cb_fd, &disk, sizeof(disk), 0) &&
+                std::memcmp(disk.magic, "HV41CB02", 8) == 0 &&
+                disk.version == 2 &&
+                pl_disk::validate_codebook(disk.cb)) {
+                ps->cb = disk.cb;
+            }
+            ::close(cb_fd);
+        }
+    }
+
+    plane_store_ = std::move(ps);
+    return true;
+}
+
+bool DeepSeekV41Model::load_engram_meta(const std::string& path, std::string* err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) {
+        if (err) *err = "Failed to open engram_meta: " + path;
+        return false;
+    }
+    char magic[8] = {};
+    f.read(magic, 8);
+    if (std::memcmp(magic, "HV41ENG2", 8) != 0) {
+        if (err) *err = "Invalid HV41ENG2 magic in: " + path;
+        return false;
+    }
+    uint32_t ver = 0;
+    f.read(reinterpret_cast<char*>(&ver), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.vocab_size), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.compressed_vocab_size), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.pad_compressed_id), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.n_engram_layers), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.max_ngram_size), 4);
+    f.read(reinterpret_cast<char*>(&engram_meta_.n_heads), 4);
+    if (!f.good() || ver != 2) {
+        if (err) *err = "Invalid HV41ENG2 header in: " + path;
+        return false;
+    }
+
+    engram_meta_.token_map.resize(engram_meta_.vocab_size);
+    f.read(reinterpret_cast<char*>(engram_meta_.token_map.data()),
+           static_cast<std::streamsize>(engram_meta_.vocab_size * sizeof(int32_t)));
+
+    const uint32_t n_layers = engram_meta_.n_engram_layers;
+    const uint32_t max_ng = engram_meta_.max_ngram_size;
+    const uint32_t n_cols = (max_ng > 1 ? (max_ng - 1) : 0) * engram_meta_.n_heads;
+
+    std::vector<int64_t> mult_buf(static_cast<std::size_t>(n_layers) * max_ng);
+    std::vector<int64_t> prime_buf(static_cast<std::size_t>(n_layers) * n_cols);
+    std::vector<int64_t> off_buf(static_cast<std::size_t>(n_layers) * n_cols);
+
+    f.read(reinterpret_cast<char*>(mult_buf.data()),
+           static_cast<std::streamsize>(mult_buf.size() * sizeof(int64_t)));
+    f.read(reinterpret_cast<char*>(prime_buf.data()),
+           static_cast<std::streamsize>(prime_buf.size() * sizeof(int64_t)));
+    f.read(reinterpret_cast<char*>(off_buf.data()),
+           static_cast<std::streamsize>(off_buf.size() * sizeof(int64_t)));
+    if (!f.good()) {
+        if (err) *err = "Truncated HV41ENG2 payload in: " + path;
+        return false;
+    }
+
+    for (uint32_t k = 0; k < n_layers && k < engrams_.size(); ++k) {
+        auto& eng = engrams_[k];
+        eng.n_hash_cols = static_cast<int>(n_cols);
+        eng.hash_multipliers.resize(max_ng);
+        for (uint32_t n = 0; n < max_ng; ++n) {
+            eng.hash_multipliers[n] = static_cast<uint64_t>(mult_buf[k * max_ng + n]);
+        }
+        eng.primes.assign(prime_buf.begin() + static_cast<std::ptrdiff_t>(k * n_cols),
+                          prime_buf.begin() + static_cast<std::ptrdiff_t>((k + 1) * n_cols));
+        eng.offsets.assign(off_buf.begin() + static_cast<std::ptrdiff_t>(k * n_cols),
+                           off_buf.begin() + static_cast<std::ptrdiff_t>((k + 1) * n_cols));
+    }
+
+    engram_meta_.loaded = true;
+    return true;
 }
 
 void DeepSeekV41Model::precompute_yarn_rope() {
@@ -302,10 +517,12 @@ void DeepSeekV41Model::attach_b2_expert(int layer, int expert,
 }
 
 bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std::string* err) {
-    promethevs::fmt::SafetensorsIndex idx;
-    if (!idx.open(model_dirs, "model.safetensors.index.json", err)) {
+    st_index_ = std::make_unique<promethevs::fmt::SafetensorsIndex>();
+    if (!st_index_->open(model_dirs, "model.safetensors.index.json", err)) {
+        st_index_.reset();
         return false;
     }
+    const auto& idx = *st_index_;
 
     const int D = cfg_.hidden_size;
     const int FF = cfg_.moe_intermediate_size;
@@ -327,16 +544,27 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         return std::find(v.begin(), v.end(), val) != v.end();
     };
 
+    const bool lazy_routed = (cache_ != nullptr) || (cfg_.n_routed_experts > 32);
+
     for (int l = 0; l < cfg_.n_layers; ++l) {
         auto& lw = layers_[static_cast<std::size_t>(l)];
         const std::string p = "layers." + std::to_string(l);
 
-        if (!read_tensor_f32(idx, p + ".attn_hc_mix.weight", lw.attn_hc_mix, true) ||
-            !read_tensor_f32(idx, p + ".attn_hc_scale", lw.attn_hc_scale, true) ||
-            !read_tensor_f32(idx, p + ".attn_hc_base", lw.attn_hc_base, true) ||
-            !read_tensor_f32(idx, p + ".ffn_hc_mix.weight", lw.ffn_hc_mix, true) ||
-            !read_tensor_f32(idx, p + ".ffn_hc_scale", lw.ffn_hc_scale, true) ||
-            !read_tensor_f32(idx, p + ".ffn_hc_base", lw.ffn_hc_base, true)) {
+        // Hyper-connections (1214 naming first, legacy fallback)
+        const bool hc_ok =
+            (read_tensor_f32(idx, p + ".hc_attn_fn", lw.attn_hc_mix, false) ||
+             read_tensor_f32(idx, p + ".attn_hc_mix.weight", lw.attn_hc_mix, false)) &&
+            (read_tensor_f32(idx, p + ".hc_attn_scale", lw.attn_hc_scale, false) ||
+             read_tensor_f32(idx, p + ".attn_hc_scale", lw.attn_hc_scale, false)) &&
+            (read_tensor_f32(idx, p + ".hc_attn_base", lw.attn_hc_base, false) ||
+             read_tensor_f32(idx, p + ".attn_hc_base", lw.attn_hc_base, false)) &&
+            (read_tensor_f32(idx, p + ".hc_ffn_fn", lw.ffn_hc_mix, false) ||
+             read_tensor_f32(idx, p + ".ffn_hc_mix.weight", lw.ffn_hc_mix, false)) &&
+            (read_tensor_f32(idx, p + ".hc_ffn_scale", lw.ffn_hc_scale, false) ||
+             read_tensor_f32(idx, p + ".ffn_hc_scale", lw.ffn_hc_scale, false)) &&
+            (read_tensor_f32(idx, p + ".hc_ffn_base", lw.ffn_hc_base, false) ||
+             read_tensor_f32(idx, p + ".ffn_hc_base", lw.ffn_hc_base, false));
+        if (!hc_ok) {
             if (err) *err = "Missing HC weights in layer " + std::to_string(l);
             return false;
         }
@@ -346,11 +574,12 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
             !read_tensor_f32(idx, p + ".attn.q_norm.weight", lw.q_norm, true) ||
             !read_linear_fp8(idx, p + ".attn.wq_b", cfg_.n_heads * cfg_.head_dim, cfg_.q_lora_rank, lw.wq_b, true) ||
             !read_linear_fp8(idx, p + ".attn.wkv", cfg_.head_dim, D, lw.wkv, true) ||
-            !read_linear_fp8(idx, p + ".attn.wo_a", cfg_.o_lora_rank, cfg_.n_heads * cfg_.head_dim / cfg_.o_groups, lw.wo_a, true) ||
-            !read_linear_fp8(idx, p + ".attn.wo_b", D, cfg_.o_lora_rank, lw.wo_b, true)) {
+            !read_linear_fp8_any(idx, p + ".attn.wo_a", lw.wo_a, true) ||
+            !read_linear_fp8_any(idx, p + ".attn.wo_b", lw.wo_b, true)) {
             if (err) *err = "Missing attention weights in layer " + std::to_string(l);
             return false;
         }
+        read_tensor_f32(idx, p + ".attn.kv_norm.weight", lw.kv_norm, false);
         read_tensor_f32(idx, p + ".attn.attn_sink", lw.attn_sink, false);
 
         const int cr = (l < static_cast<int>(cfg_.compress_ratios.size())) ? cfg_.compress_ratios[l] : 0;
@@ -358,51 +587,82 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
             lw.has_compressor = true;
             read_linear_fp8(idx, p + ".attn.compressor.proj", cfg_.head_dim, cfg_.head_dim, lw.comp_proj, true);
             read_tensor_f32(idx, p + ".attn.compressor.score", lw.comp_score, false);
+        } else if (cr > 0 && idx.has_tensor(p + ".attn.compressor.wkv.weight")) {
+            lw.has_compressor = true;
+            read_linear_fp8_any(idx, p + ".attn.compressor.wkv", lw.comp_proj, true);
         }
         if (is_in(cfg_.index_source_layers, l) && idx.has_tensor(p + ".attn.indexer.wq.weight")) {
             lw.has_indexer = true;
             read_linear_fp8(idx, p + ".attn.indexer.wq", cfg_.index_n_heads * cfg_.index_head_dim, D, lw.idx_wq, true);
             read_linear_fp8(idx, p + ".attn.indexer.wk", cfg_.index_head_dim, D, lw.idx_wk, true);
+        } else if (is_in(cfg_.index_source_layers, l) && idx.has_tensor(p + ".attn.indexer.wq_b.weight")) {
+            lw.has_indexer = true;
+            read_linear_fp8_any(idx, p + ".attn.indexer.wq_b", lw.idx_wq, true);
+            read_linear_fp8_any(idx, p + ".attn.indexer.wk", lw.idx_wk, true);
         }
 
+        const std::string moe_p = idx.has_tensor(p + ".ffn.gate.weight") ? (p + ".ffn") : (p + ".moe");
         if (!read_tensor_f32(idx, p + ".ffn_norm.weight", lw.ffn_norm, true) ||
-            !read_tensor_f32(idx, p + ".moe.gate.weight", lw.gate_w, true)) {
+            !read_tensor_f32(idx, moe_p + ".gate.weight", lw.gate_w, true)) {
             if (err) *err = "Missing MoE gate/norm in layer " + std::to_string(l);
             return false;
         }
-        read_tensor_f32(idx, p + ".moe.gate.bias", lw.gate_bias, false);
+        read_tensor_f32(idx, moe_p + ".gate.bias", lw.gate_bias, false);
 
-        lw.routed_fp4.resize(static_cast<std::size_t>(cfg_.n_routed_experts));
         lw.routed_b2.resize(static_cast<std::size_t>(cfg_.n_routed_experts));
-        for (int e = 0; e < cfg_.n_routed_experts; ++e) {
-            if (!read_fp4_expert(idx, p + ".moe.experts." + std::to_string(e),
-                                 lw.routed_fp4[static_cast<std::size_t>(e)])) {
-                if (err) *err = "Missing FP4 expert " + std::to_string(e) + " in layer " + std::to_string(l);
-                return false;
+        if (!lazy_routed) {
+            lw.routed_fp4.resize(static_cast<std::size_t>(cfg_.n_routed_experts));
+            for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                if (!read_fp4_expert(idx, moe_p + ".experts." + std::to_string(e),
+                                     lw.routed_fp4[static_cast<std::size_t>(e)])) {
+                    if (err) *err = "Missing FP4 expert " + std::to_string(e) + " in layer " + std::to_string(l);
+                    return false;
+                }
             }
         }
-        if (!read_linear_fp8(idx, p + ".moe.shared_experts.w1", FF, D, lw.shared_w1, true) ||
-            !read_linear_fp8(idx, p + ".moe.shared_experts.w2", D, FF, lw.shared_w2, true) ||
-            !read_linear_fp8(idx, p + ".moe.shared_experts.w3", FF, D, lw.shared_w3, true)) {
+        if (!read_linear_fp8(idx, moe_p + ".shared_experts.w1", FF, D, lw.shared_w1, true) ||
+            !read_linear_fp8(idx, moe_p + ".shared_experts.w2", D, FF, lw.shared_w2, true) ||
+            !read_linear_fp8(idx, moe_p + ".shared_experts.w3", FF, D, lw.shared_w3, true)) {
             if (err) *err = "Missing shared_experts in layer " + std::to_string(l);
             return false;
         }
     }
 
+    // Engram tables: zero-copy mmap for 1214 (189 GiB!), eager copy only for tiny legacy tables.
     for (std::size_t k = 0; k < engrams_.size(); ++k) {
         auto& eng = engrams_[k];
-        const std::string p = "engram." + std::to_string(k);
-        auto tv = idx.get_tensor(p + ".table.weight");
-        if (tv.valid()) {
-            eng.table_q.assign(tv.ptr, tv.ptr + tv.nbytes);
-            if (!read_tensor_f32(idx, p + ".table.scale", eng.table_s, false) || eng.table_s.empty()) {
-                eng.table_s.assign(static_cast<std::size_t>(eng.num_embeddings) * (eng.emb_dim / 32), 1.0f);
+        const std::string p1214 = "layers." + std::to_string(eng.layer_id) + ".engram";
+        const std::string plegacy = "engram." + std::to_string(k);
+        if (idx.has_tensor(p1214 + ".embed.weight")) {
+            auto tv = idx.get_tensor(p1214 + ".embed.weight");
+            auto ts = idx.get_tensor(p1214 + ".embed.scale");
+            if (tv.valid()) {
+                eng.table_q_ptr = tv.ptr;
+                eng.table_s_u8_ptr = ts.valid() ? ts.ptr : nullptr;
+                if (tv.shape.size() == 2) {
+                    eng.num_embeddings = static_cast<int>(tv.shape[0]);
+                    eng.emb_dim = static_cast<int>(tv.shape[1]);
+                }
+                if (!read_linear_fp8_any(idx, p1214 + ".wkv", eng.wkv, true) ||
+                    !read_tensor_f32(idx, p1214 + ".q_weight", eng.q_w, true) ||
+                    !read_tensor_f32(idx, p1214 + ".k_weight", eng.k_w, true)) {
+                    if (err) *err = "Missing 1214 Engram weights for layer " + std::to_string(eng.layer_id);
+                    return false;
+                }
             }
-            if (!read_linear_fp8(idx, p + ".wkv", 2 * D, eng.emb_dim, eng.wkv, true) ||
-                !read_tensor_f32(idx, p + ".q_w", eng.q_w, true) ||
-                !read_tensor_f32(idx, p + ".k_w", eng.k_w, true)) {
-                if (err) *err = "Missing Engram weights for index " + std::to_string(k);
-                return false;
+        } else {
+            auto tv = idx.get_tensor(plegacy + ".table.weight");
+            if (tv.valid()) {
+                eng.table_q.assign(tv.ptr, tv.ptr + tv.nbytes);
+                if (!read_tensor_f32(idx, plegacy + ".table.scale", eng.table_s, false) || eng.table_s.empty()) {
+                    eng.table_s.assign(static_cast<std::size_t>(eng.num_embeddings) * (eng.emb_dim / 32), 1.0f);
+                }
+                if (!read_linear_fp8(idx, plegacy + ".wkv", 2 * D, eng.emb_dim, eng.wkv, true) ||
+                    !read_tensor_f32(idx, plegacy + ".q_w", eng.q_w, true) ||
+                    !read_tensor_f32(idx, plegacy + ".k_w", eng.k_w, true)) {
+                    if (err) *err = "Missing Engram weights for index " + std::to_string(k);
+                    return false;
+                }
             }
         }
     }
@@ -412,6 +672,13 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         const std::size_t semi = first_dir.find(';');
         if (semi != std::string::npos) first_dir = first_dir.substr(0, semi);
         while (first_dir.size() > 1 && first_dir.back() == '/') first_dir.pop_back();
+        if (!engram_meta_.loaded) {
+            std::ifstream test_em(first_dir + "/engram_meta.bin", std::ios::binary);
+            if (test_em.is_open()) {
+                test_em.close();
+                load_engram_meta(first_dir + "/engram_meta.bin", nullptr);
+            }
+        }
         std::ifstream hf(first_dir + "/engram_hash.bin", std::ios::binary);
         if (hf.is_open()) {
             uint32_t magic = 0, ver = 0, n_eng = 0, max_ng = 0;
@@ -430,6 +697,7 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         }
     }
 
+    const bool lazy_mtp_experts = (cfg_.dspark_n_routed_experts > 32);
     for (int j = 0; j < static_cast<int>(mtp_layers_.size()); ++j) {
         auto& dw = mtp_layers_[static_cast<std::size_t>(j)];
         const std::string p = "mtp." + std::to_string(j);
@@ -440,26 +708,29 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         read_tensor_f32(idx, p + ".attn.q_norm.weight", dw.q_norm, true);
         read_linear_fp8(idx, p + ".attn.wq_b", cfg_.n_heads * cfg_.head_dim, cfg_.q_lora_rank, dw.wq_b, true);
         read_linear_fp8(idx, p + ".attn.wkv", cfg_.head_dim, D, dw.wkv, true);
-        read_linear_fp8(idx, p + ".attn.wo_a", cfg_.o_lora_rank, cfg_.n_heads * cfg_.head_dim / cfg_.o_groups, dw.wo_a, true);
-        read_linear_fp8(idx, p + ".attn.wo_b", D, cfg_.o_lora_rank, dw.wo_b, true);
+        read_linear_fp8_any(idx, p + ".attn.wo_a", dw.wo_a, true);
+        read_linear_fp8_any(idx, p + ".attn.wo_b", dw.wo_b, true);
 
+        const std::string mp = idx.has_tensor(p + ".ffn.gate.weight") ? (p + ".ffn") : (p + ".moe");
         read_tensor_f32(idx, p + ".ffn_norm.weight", dw.ffn_norm, true);
-        read_tensor_f32(idx, p + ".moe.gate.weight", dw.gate_w, true);
-        read_tensor_f32(idx, p + ".moe.gate.bias", dw.gate_bias, false);
+        read_tensor_f32(idx, mp + ".gate.weight", dw.gate_w, true);
+        read_tensor_f32(idx, mp + ".gate.bias", dw.gate_bias, false);
 
-        dw.routed_fp4.resize(static_cast<std::size_t>(cfg_.dspark_n_routed_experts));
-        for (int e = 0; e < cfg_.dspark_n_routed_experts; ++e) {
-            read_fp4_expert(idx, p + ".moe.experts." + std::to_string(e),
-                            dw.routed_fp4[static_cast<std::size_t>(e)]);
+        if (!lazy_mtp_experts) {
+            dw.routed_fp4.resize(static_cast<std::size_t>(cfg_.dspark_n_routed_experts));
+            for (int e = 0; e < cfg_.dspark_n_routed_experts; ++e) {
+                read_fp4_expert(idx, mp + ".experts." + std::to_string(e),
+                                dw.routed_fp4[static_cast<std::size_t>(e)]);
+            }
         }
-        read_linear_fp8(idx, p + ".moe.shared_experts.w1", FF, D, dw.shared_w1, true);
-        read_linear_fp8(idx, p + ".moe.shared_experts.w2", D, FF, dw.shared_w2, true);
-        read_linear_fp8(idx, p + ".moe.shared_experts.w3", FF, D, dw.shared_w3, true);
+        read_linear_fp8(idx, mp + ".shared_experts.w1", FF, D, dw.shared_w1, true);
+        read_linear_fp8(idx, mp + ".shared_experts.w2", D, FF, dw.shared_w2, true);
+        read_linear_fp8(idx, mp + ".shared_experts.w3", FF, D, dw.shared_w3, true);
 
-        read_tensor_f32(idx, p + ".hidden_proj.weight", dw.hidden_proj, true);
-        read_tensor_f32(idx, p + ".markov_u.weight", dw.markov_u, true);
-        read_tensor_f32(idx, p + ".markov_v.weight", dw.markov_v, true);
-        read_tensor_f32(idx, p + ".conf.weight", dw.conf_w, true);
+        read_tensor_f32(idx, p + ".hidden_proj.weight", dw.hidden_proj, false);
+        read_tensor_f32(idx, p + ".markov_u.weight", dw.markov_u, false);
+        read_tensor_f32(idx, p + ".markov_v.weight", dw.markov_v, false);
+        read_tensor_f32(idx, p + ".conf.weight", dw.conf_w, false);
         std::vector<float> cb;
         if (read_tensor_f32(idx, p + ".conf.bias", cb, false) && !cb.empty()) {
             dw.conf_b = cb[0];
@@ -576,7 +847,8 @@ void DeepSeekV41Model::run_grouped_wo_a(const LinearFP8& wo_a, const float* x, i
                                         gpu::StreamKind stream) const {
     const int G = cfg_.o_groups;
     const int in_g = (cfg_.n_heads / G) * cfg_.head_dim;
-    const int out_g = cfg_.o_lora_rank / G;
+    const int wo_out = wo_a.N;
+    const int out_g = wo_out / G;
 
     if (!wo_a.w_q.empty()) {
         std::vector<float> x_g(static_cast<std::size_t>(M) * in_g);
@@ -599,7 +871,7 @@ void DeepSeekV41Model::run_grouped_wo_a(const LinearFP8& wo_a, const float* x, i
                                  wo_a.w_s.data() + static_cast<std::size_t>(g) * ws_stride,
                                  M, out_g, in_g, y_g.data(), stream);
             for (int m = 0; m < M; ++m) {
-                std::memcpy(out + static_cast<std::size_t>(m) * cfg_.o_lora_rank + static_cast<std::size_t>(g) * out_g,
+                std::memcpy(out + static_cast<std::size_t>(m) * wo_out + static_cast<std::size_t>(g) * out_g,
                             y_g.data() + static_cast<std::size_t>(m) * out_g,
                             static_cast<std::size_t>(out_g) * sizeof(float));
             }
@@ -609,20 +881,184 @@ void DeepSeekV41Model::run_grouped_wo_a(const LinearFP8& wo_a, const float* x, i
             const float* wg = wo_a.f32.data() + static_cast<std::size_t>(g) * out_g * in_g;
             for (int m = 0; m < M; ++m) {
                 const float* xm = x + static_cast<std::size_t>(m) * (G * in_g) + static_cast<std::size_t>(g) * in_g;
-                float* om = out + static_cast<std::size_t>(m) * cfg_.o_lora_rank + static_cast<std::size_t>(g) * out_g;
+                float* om = out + static_cast<std::size_t>(m) * wo_out + static_cast<std::size_t>(g) * out_g;
                 matmul_f32_nt(xm, wg, 1, out_g, in_g, om);
             }
         }
     }
 }
 
+bool DeepSeekV41Model::resolve_fp4_expert_from_index(int layer, int expert,
+                                                     const uint8_t*& w1_c, const uint8_t*& w1_s,
+                                                     const uint8_t*& w2_c, const uint8_t*& w2_s,
+                                                     const uint8_t*& w3_c, const uint8_t*& w3_s) const {
+    if (!st_index_) return false;
+    const std::string p = "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert);
+    auto c1 = st_index_->get_tensor(p + ".w1.weight");
+    auto s1 = st_index_->get_tensor(p + ".w1.scale");
+    auto c2 = st_index_->get_tensor(p + ".w2.weight");
+    auto s2 = st_index_->get_tensor(p + ".w2.scale");
+    auto c3 = st_index_->get_tensor(p + ".w3.weight");
+    auto s3 = st_index_->get_tensor(p + ".w3.scale");
+    if (!c1.valid() || !s1.valid() || !c2.valid() || !s2.valid() || !c3.valid() || !s3.valid()) {
+        return false;
+    }
+    w1_c = c1.ptr; w1_s = s1.ptr;
+    w2_c = c2.ptr; w2_s = s2.ptr;
+    w3_c = c3.ptr; w3_s = s3.ptr;
+    return true;
+}
+
+bool DeepSeekV41Model::restore_fp4_from_plane(int layer, int expert,
+                                              const uint8_t* b2_rec,
+                                              std::vector<uint8_t>& c1, std::vector<uint8_t>& s1,
+                                              std::vector<uint8_t>& c2, std::vector<uint8_t>& s2,
+                                              std::vector<uint8_t>& c3, std::vector<uint8_t>& s3) const {
+    if (!plane_store_ || plane_store_->fd < 0 || !b2_rec) return false;
+    const uint32_t key = storage::make_key(static_cast<uint16_t>(layer),
+                                           static_cast<uint16_t>(expert));
+    auto it = plane_store_->index.find(key);
+    if (it == plane_store_->index.end()) return false;
+    const auto& loc = it->second;
+    const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
+    std::vector<uint8_t> pl_buf(total);
+    if (!pl_disk::pread_all(plane_store_->fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+        return false;
+    }
+
+    const uint32_t D = static_cast<uint32_t>(cfg_.hidden_size);
+    const uint32_t FF = static_cast<uint32_t>(cfg_.moe_intermediate_size);
+    c1.resize(static_cast<std::size_t>(FF) * (D / 2));
+    s1.resize(static_cast<std::size_t>(FF) * (D / 32));
+    c2.resize(static_cast<std::size_t>(D) * (FF / 2));
+    s2.resize(static_cast<std::size_t>(D) * (FF / 32));
+    c3.resize(static_cast<std::size_t>(FF) * (D / 2));
+    s3.resize(static_cast<std::size_t>(FF) * (D / 32));
+
+    const uint8_t* b2secs[3] = {
+        b2_rec,
+        b2_rec + b2_w1_bytes_,
+        b2_rec + b2_w1_bytes_ + b2_w2_bytes_
+    };
+    const uint8_t* plsecs[3] = {
+        pl_buf.data(),
+        pl_buf.data() + loc.w1_bytes,
+        pl_buf.data() + loc.w1_bytes + loc.w2_bytes
+    };
+    const uint32_t Ns[3] = {FF, D, FF};
+    const uint32_t Ks[3] = {D, FF, D};
+    uint8_t* codes[3] = {c1.data(), c2.data(), c3.data()};
+    uint8_t* scales[3] = {s1.data(), s2.data(), s3.data()};
+
+    return hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 0, true, &plane_store_->cb) == 0;
+}
+
 void DeepSeekV41Model::run_engram(int engram_idx, const ForwardState& state,
                                   const int32_t* token_ids, int seqlen, int start_pos,
                                   float* h, gpu::StreamKind stream) const {
     const auto& eng = engrams_[static_cast<std::size_t>(engram_idx)];
-    if (eng.table_q.empty()) return;
+    const bool has_mmap = (eng.table_q_ptr != nullptr);
+    if (!has_mmap && eng.table_q.empty()) return;
 
     const int D = cfg_.hidden_size;
+    const int hc = cfg_.hc_mult;
+
+    // Exact DeepSeek-V4.1-Flash-1214 Engram path (zero-copy mmap + prime-bucketed XOR hashing).
+    if (has_mmap && engram_meta_.loaded && eng.wkv.N == (hc + 1) * D && !eng.primes.empty()) {
+        const int n_cols = eng.n_hash_cols;
+        const int hd = cfg_.engram_head_dim;
+        const int kb = hd / 32;
+        const int in_dim = n_cols * hd;
+        std::vector<float> emb_buf(static_cast<std::size_t>(seqlen) * in_dim, 0.0f);
+
+        const int max_n = static_cast<int>(engram_meta_.max_ngram_size);
+        const int32_t pad_c = static_cast<int32_t>(engram_meta_.pad_compressed_id);
+        const int n_heads = static_cast<int>(engram_meta_.n_heads);
+
+        for (int t = 0; t < seqlen; ++t) {
+            const int pos = start_pos + t;
+            uint64_t rolling = 0;
+            for (int shift = 0; shift < max_n; ++shift) {
+                const int p = pos - shift;
+                int32_t ctok = pad_c;
+                if (p >= 0) {
+                    int32_t raw_tok = cfg_.engram_pad_token_id;
+                    if (p >= start_pos && (p - start_pos) < seqlen) {
+                        raw_tok = token_ids[p - start_pos];
+                    } else if (p < static_cast<int>(state.engram_token_history.size())) {
+                        raw_tok = state.engram_token_history[static_cast<std::size_t>(p)];
+                    }
+                    if (raw_tok >= 0 && static_cast<uint32_t>(raw_tok) < engram_meta_.vocab_size) {
+                        ctok = engram_meta_.token_map[static_cast<std::size_t>(raw_tok)];
+                    }
+                }
+                const int64_t prod = static_cast<int64_t>(ctok) *
+                                     static_cast<int64_t>(eng.hash_multipliers[static_cast<std::size_t>(shift)]);
+                if (shift == 0) {
+                    rolling = static_cast<uint64_t>(prod);
+                } else {
+                    rolling ^= static_cast<uint64_t>(prod);
+                    const int ng_idx = shift - 1;
+                    for (int hh = 0; hh < n_heads; ++hh) {
+                        const int col = ng_idx * n_heads + hh;
+                        const int64_t prime = eng.primes[static_cast<std::size_t>(col)];
+                        const int64_t off = eng.offsets[static_cast<std::size_t>(col)];
+                        const int64_t row = (static_cast<int64_t>(rolling) % prime) + off;
+                        const uint8_t* q_row = eng.table_q_ptr + static_cast<std::size_t>(row) * hd;
+                        float* dst = emb_buf.data() + static_cast<std::size_t>(t) * in_dim +
+                                     static_cast<std::size_t>(col) * hd;
+                        if (eng.table_s_u8_ptr) {
+                            const uint8_t* s_row = eng.table_s_u8_ptr + static_cast<std::size_t>(row) * kb;
+                            for (int b = 0; b < kb; ++b) {
+                                const float sc = hv41rq::E8M0_TABLE[s_row[b]];
+                                for (int i = 0; i < 32; ++i) {
+                                    dst[b * 32 + i] = hv41rq::E4M3_TABLE[q_row[b * 32 + i]] * sc;
+                                }
+                            }
+                        } else {
+                            for (int i = 0; i < hd; ++i) {
+                                dst[i] = hv41rq::E4M3_TABLE[q_row[i]];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<float> kv(static_cast<std::size_t>(seqlen) * (hc + 1) * D);
+        run_linear(eng.wkv, emb_buf.data(), seqlen, kv.data(), stream);
+
+        const float eps = cfg_.norm_eps;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
+        for (int t = 0; t < seqlen; ++t) {
+            const float* kv_t = kv.data() + static_cast<std::size_t>(t) * (hc + 1) * D;
+            const float* val = kv_t + static_cast<std::size_t>(hc) * D;
+            for (int m = 0; m < hc; ++m) {
+                float* hm = h + (static_cast<std::size_t>(t) * hc + m) * D;
+                const float* km = kv_t + static_cast<std::size_t>(m) * D;
+                const float* qw = eng.q_w.data() + static_cast<std::size_t>(m) * D;
+                const float* kw = eng.k_w.data() + static_cast<std::size_t>(m) * D;
+                float hh_sq = 0.0f, kk_sq = 0.0f, dot = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    hh_sq += hm[d] * hm[d];
+                    kk_sq += km[d] * km[d];
+                    dot += hm[d] * (qw[d] * kw[d]) * km[d];
+                }
+                const float rstd_h = 1.0f / std::sqrt(hh_sq / static_cast<float>(D) + eps);
+                const float rstd_k = 1.0f / std::sqrt(kk_sq / static_cast<float>(D) + eps);
+                const float scaled = dot * rstd_h * rstd_k * inv_sqrt_d;
+                const float sroot = std::copysign(std::sqrt(std::max(std::abs(scaled), 1e-6f)), scaled);
+                const float gate = 1.0f / (1.0f + std::exp(-sroot));
+                for (int d = 0; d < D; ++d) {
+                    hm[d] += gate * val[d];
+                }
+            }
+        }
+        return;
+    }
+
+    // Legacy synthetic/tiny Engram path.
+    if (eng.table_q.empty()) return;
     const int emb_dim = eng.emb_dim;
     const int kb = emb_dim / 32;
     std::vector<float> emb_buf(static_cast<std::size_t>(seqlen) * emb_dim, 0.0f);
@@ -836,6 +1272,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                             1, seqlen, H, RD, HD, false, stream);
 
         run_linear(lw.wkv, norm_buf.data(), seqlen, kv_new.data(), stream);
+        if (!lw.kv_norm.empty()) {
+            backend_->rmsnorm(kv_new.data(), lw.kv_norm.data(), seqlen, HD, cfg_.norm_eps, kv_new.data(), stream);
+        }
         backend_->yarn_rope(kv_new.data(),
                             cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
                             sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
@@ -920,6 +1359,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                             sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
                             1, seqlen, H, RD, HD, true, stream);
 
+        o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
         run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
         run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
 
@@ -945,6 +1385,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         std::fill(sub_out.begin(), sub_out.end(), 0.0f);
         std::vector<float> exp_out(static_cast<std::size_t>(D));
 
+        std::vector<uint8_t> rc1, rs1, rc2, rs2, rc3, rs3;
         for (int t = 0; t < seqlen; ++t) {
             const float* xt = norm_buf.data() + static_cast<std::size_t>(t) * D;
             float* ot = sub_out.data() + static_cast<std::size_t>(t) * D;
@@ -954,21 +1395,71 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 if (mode == ExecMode::Cheap && rw < expert_skip_threshold_) {
                     continue;
                 }
-                const auto& be = lw.routed_b2[static_cast<std::size_t>(eid)];
-                if (mode == ExecMode::Cheap && be.attached) {
-                    backend_->expert_b2_swiglu(xt, 1, D, FF,
-                                               be.w1.data(), be.w2.data(), be.w3.data(),
-                                               &rw, cfg_.swiglu_limit, exp_out.data(), stream);
-                } else {
+
+                bool ran = false;
+                if (eid < static_cast<int>(lw.routed_b2.size())) {
+                    const auto& be = lw.routed_b2[static_cast<std::size_t>(eid)];
+                    if (mode == ExecMode::Cheap && be.attached) {
+                        backend_->expert_b2_swiglu(xt, 1, D, FF,
+                                                   be.w1.data(), be.w2.data(), be.w3.data(),
+                                                   &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+                        ran = true;
+                    }
+                }
+
+                if (!ran && cache_ != nullptr) {
+                    auto acq = cache_->acquire(static_cast<uint16_t>(l),
+                                               static_cast<uint16_t>(eid),
+                                               k, mode == ExecMode::Cheap);
+                    if (acq.entry && acq.entry->data) {
+                        const uint8_t* base = acq.entry->data;
+                        if (mode == ExecMode::Cheap && acq.entry->is_b2) {
+                            backend_->expert_b2_swiglu(xt, 1, D, FF,
+                                                       base,
+                                                       base + b2_w1_bytes_,
+                                                       base + b2_w1_bytes_ + b2_w2_bytes_,
+                                                       &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+                            ran = true;
+                        } else if (mode == ExecMode::Exact && acq.entry->is_b2 && plane_store_ &&
+                                   restore_fp4_from_plane(l, eid, base, rc1, rs1, rc2, rs2, rc3, rs3)) {
+                            backend_->expert_fp4_swiglu(xt, 1, D, FF,
+                                                        rc1.data(), rs1.data(),
+                                                        rc2.data(), rs2.data(),
+                                                        rc3.data(), rs3.data(),
+                                                        &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+                            ran = true;
+                        }
+                        cache_->release(acq.entry);
+                    }
+                }
+
+                if (!ran && eid < static_cast<int>(lw.routed_fp4.size()) &&
+                    !lw.routed_fp4[static_cast<std::size_t>(eid)].empty()) {
                     const auto& fe = lw.routed_fp4[static_cast<std::size_t>(eid)];
                     backend_->expert_fp4_swiglu(xt, 1, D, FF,
                                                 fe.w1_c.data(), fe.w1_s.data(),
                                                 fe.w2_c.data(), fe.w2_s.data(),
                                                 fe.w3_c.data(), fe.w3_s.data(),
                                                 &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+                    ran = true;
                 }
-                for (int d = 0; d < D; ++d) {
-                    ot[d] += exp_out[static_cast<std::size_t>(d)];
+
+                if (!ran) {
+                    const uint8_t *w1_c = nullptr, *w1_s = nullptr;
+                    const uint8_t *w2_c = nullptr, *w2_s = nullptr;
+                    const uint8_t *w3_c = nullptr, *w3_s = nullptr;
+                    if (resolve_fp4_expert_from_index(l, eid, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s)) {
+                        backend_->expert_fp4_swiglu(xt, 1, D, FF,
+                                                    w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+                                                    &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+                        ran = true;
+                    }
+                }
+
+                if (ran) {
+                    for (int d = 0; d < D; ++d) {
+                        ot[d] += exp_out[static_cast<std::size_t>(d)];
+                    }
                 }
             }
         }
@@ -1120,7 +1611,7 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
                         rope_sin_.data() + static_cast<std::size_t>(start_pos) * half_rd,
                         1, B_blk, H, RD, HD, true, stream);
 
-    std::vector<float> o_lora(static_cast<std::size_t>(B_blk) * cfg_.o_lora_rank);
+    std::vector<float> o_lora(static_cast<std::size_t>(B_blk) * std::max(1, dw.wo_a.N));
     std::vector<float> sub_out(static_cast<std::size_t>(B_blk) * D);
     run_grouped_wo_a(dw.wo_a, attn_out.data(), B_blk, o_lora.data(), stream);
     run_linear(dw.wo_b, o_lora.data(), B_blk, sub_out.data(), stream);

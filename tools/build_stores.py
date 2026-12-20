@@ -41,6 +41,39 @@ def save_state(state_path, state):
     os.replace(tmp, state_path)
 
 
+def load_model_dims(model_dir):
+    """Auto-detect MoE dims from config.json (nested text_config or flat) or inference/config.json."""
+    defaults = {
+        "first_layer": 0,
+        "layers": 40,
+        "experts": 384,
+        "hidden": 5120,
+        "intermediate": 2304,
+    }
+    if not model_dir:
+        return defaults
+    first_dir = model_dir.split(";")[0].rstrip("/")
+    for rel in ("config.json", os.path.join("inference", "config.json")):
+        p = os.path.join(first_dir, rel)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            continue
+        cfg = raw.get("text_config", raw) if isinstance(raw, dict) else {}
+        if not isinstance(cfg, dict):
+            continue
+        defaults["layers"] = int(cfg.get("num_hidden_layers", cfg.get("n_layers", defaults["layers"])))
+        defaults["experts"] = int(cfg.get("n_routed_experts", defaults["experts"]))
+        defaults["hidden"] = int(cfg.get("hidden_size", cfg.get("dim", defaults["hidden"])))
+        defaults["intermediate"] = int(cfg.get("moe_intermediate_size", cfg.get("moe_inter_dim", defaults["intermediate"])))
+        defaults["first_layer"] = int(cfg.get("first_k_dense_replace", 0))
+        break
+    return defaults
+
+
 def build_pipeline_steps(args):
     os.makedirs(args.out_dir, exist_ok=True)
     b2_pack = os.path.join(args.out_dir, "experts.b2pk")
@@ -48,6 +81,13 @@ def build_pipeline_steps(args):
     codebook = os.path.join(args.out_dir, "plane_codebook.bin")
     plane_pack = os.path.join(args.out_dir, "experts.plpk")
     plane_idx = plane_pack + ".idx"
+
+    dims = load_model_dims(args.model_dir)
+    first_layer = args.first_layer if args.first_layer is not None else dims["first_layer"]
+    layers = args.layers if args.layers is not None else dims["layers"]
+    experts = args.experts if args.experts is not None else dims["experts"]
+    hidden = args.hidden if args.hidden is not None else dims["hidden"]
+    intermediate = args.intermediate if args.intermediate is not None else dims["intermediate"]
 
     b2pack_bin = find_tool(args.build_dir, "b2pack")
     stats_bin = find_tool(args.build_dir, "plane_stats")
@@ -60,11 +100,11 @@ def build_pipeline_steps(args):
         "--model-dir", args.model_dir,
         "--out", b2_pack,
         "--index", b2_idx,
-        "--first-layer", str(args.first_layer),
-        "--layers", str(args.layers),
-        "--experts", str(args.experts),
-        "--hidden", str(args.hidden),
-        "--intermediate", str(args.intermediate),
+        "--first-layer", str(first_layer),
+        "--layers", str(layers),
+        "--experts", str(experts),
+        "--hidden", str(hidden),
+        "--intermediate", str(intermediate),
     ]
     if args.verify:
         b2_cmd.append("--verify")
@@ -101,11 +141,11 @@ def main():
     parser.add_argument("--model-dir", default="", help="Semicolon-separated safetensors dirs")
     parser.add_argument("--out-dir", default="./stores", help="Output directory for packs & state")
     parser.add_argument("--build-dir", default="./build-cpu", help="Directory containing b2pack/plane_stats/planepack")
-    parser.add_argument("--first-layer", type=int, default=3, help="First MoE layer index")
-    parser.add_argument("--layers", type=int, default=58, help="Number of MoE layers")
-    parser.add_argument("--experts", type=int, default=256, help="Experts per layer")
-    parser.add_argument("--hidden", type=int, default=5120, help="Hidden dimension D")
-    parser.add_argument("--intermediate", type=int, default=2304, help="Intermediate dimension FF")
+    parser.add_argument("--first-layer", type=int, default=None, help="First MoE layer index (auto from config.json)")
+    parser.add_argument("--layers", type=int, default=None, help="Number of MoE layers (auto from config.json)")
+    parser.add_argument("--experts", type=int, default=None, help="Experts per layer (auto from config.json)")
+    parser.add_argument("--hidden", type=int, default=None, help="Hidden dimension D (auto from config.json)")
+    parser.add_argument("--intermediate", type=int, default=None, help="Intermediate dimension FF (auto from config.json)")
     parser.add_argument("--samples", type=int, default=64, help="plane_stats sample count")
     parser.add_argument("--plan", action="store_true", help="Print execution plan and exit")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing")
