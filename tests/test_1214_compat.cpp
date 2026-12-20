@@ -25,6 +25,14 @@
 
 namespace {
 
+#define CHECK(expr)                                                                 \
+    do {                                                                            \
+        if (!(expr)) {                                                              \
+            std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #expr); \
+            std::exit(1);                                                           \
+        }                                                                           \
+    } while (0)
+
 bool write_file_bytes(const std::string& path, const void* data, std::size_t n) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
@@ -200,8 +208,8 @@ void test_pack_and_restore_1214_names() {
         pos += r.bytes.size();
     }
 
-    assert(write_file_bytes((tmp / "model.safetensors").string(), shard.data(), shard.size()));
-    assert(write_file_bytes((tmp / "model.safetensors.index.json").string(), wm_json.data(), wm_json.size()));
+    CHECK(write_file_bytes((tmp / "model.safetensors").string(), shard.data(), shard.size()));
+    CHECK(write_file_bytes((tmp / "model.safetensors.index.json").string(), wm_json.data(), wm_json.size()));
 
     // Find tools in current build dir (ctest runs from build dir).
     const fs::path b2pack_bin = fs::exists("./b2pack") ? "./b2pack" : "../b2pack";
@@ -215,11 +223,11 @@ void test_pack_and_restore_1214_names() {
     std::string cmd1 = b2pack_bin.string() + " --model-dir " + tmp.string() +
                        " --out " + b2_path + " --first-layer 0 --layers 1 --experts 2" +
                        " --hidden 64 --intermediate 32 --verify";
-    assert(std::system(cmd1.c_str()) == 0);
+    CHECK(std::system(cmd1.c_str()) == 0);
 
     std::string cmd2 = stats_bin.string() + " --model-dir " + tmp.string() +
                        " --b2-pack " + b2_path + " --out " + cb_path + " --samples 2";
-    assert(std::system(cmd2.c_str()) == 0);
+    CHECK(std::system(cmd2.c_str()) == 0);
 
     // Verify HV41CB02 header.
     {
@@ -228,14 +236,14 @@ void test_pack_and_restore_1214_names() {
         uint32_t ver = 0;
         cbf.read(magic, 8);
         cbf.read(reinterpret_cast<char*>(&ver), 4);
-        assert(std::memcmp(magic, "HV41CB02", 8) == 0);
-        assert(ver == 2);
+        CHECK(std::memcmp(magic, "HV41CB02", 8) == 0);
+        CHECK(ver == 2);
     }
 
     std::string cmd3 = planepack_bin.string() + " --model-dir " + tmp.string() +
                        " --b2-pack " + b2_path + " --codebook " + cb_path +
                        " --out " + pl_path + " --verify";
-    assert(std::system(cmd3.c_str()) == 0);
+    CHECK(std::system(cmd3.c_str()) == 0);
 
     // Exercise ExpertCache + PlaneStore attach on DeepSeekV41Model.
     promethevs::gpu::CpuRefBackend backend(true);
@@ -268,7 +276,7 @@ void test_pack_and_restore_1214_names() {
     cfg.dspark_markov_rank = 8;
 
     int b2_fd = ::open(b2_path.c_str(), O_RDONLY);
-    assert(b2_fd >= 0);
+    CHECK(b2_fd >= 0);
     const std::size_t w1_s = hv41b2::section_bytes(FF, D);
     const std::size_t w2_s = hv41b2::section_bytes(D, FF);
     const std::size_t w3_s = hv41b2::section_bytes(FF, D);
@@ -284,7 +292,7 @@ void test_pack_and_restore_1214_names() {
     model.init_synthetic_weights(7);
     model.set_b2_section_sizes(w1_s, w2_s, w3_s);
     std::string err;
-    assert(model.attach_plane_store(pl_path, "", cb_path, &err));
+    CHECK(model.attach_plane_store(pl_path, "", cb_path, &err));
 
     promethevs::model::ForwardState st_cheap, st_exact;
     st_cheap.init(cfg);
@@ -292,14 +300,14 @@ void test_pack_and_restore_1214_names() {
     int32_t tok = 5;
     std::vector<float> lg_cheap, lg_exact;
     model.forward_tokens(st_cheap, &tok, 1, 0, promethevs::model::ExecMode::Cheap,
-                         promethevs::gpu::StreamKind::Compute, lg_cheap);
+                         promethevs::gpu::StreamKind::Lane0, lg_cheap);
     model.forward_tokens(st_exact, &tok, 1, 0, promethevs::model::ExecMode::Exact,
-                         promethevs::gpu::StreamKind::Compute, lg_exact);
-    assert(lg_cheap.size() == static_cast<std::size_t>(cfg.vocab_size));
-    assert(lg_exact.size() == static_cast<std::size_t>(cfg.vocab_size));
+                         promethevs::gpu::StreamKind::Lane0, lg_exact);
+    CHECK(lg_cheap.size() == static_cast<std::size_t>(cfg.vocab_size));
+    CHECK(lg_exact.size() == static_cast<std::size_t>(cfg.vocab_size));
     for (std::size_t i = 0; i < lg_exact.size(); ++i) {
-        assert(std::isfinite(lg_cheap[i]));
-        assert(std::isfinite(lg_exact[i]));
+        CHECK(std::isfinite(lg_cheap[i]));
+        CHECK(std::isfinite(lg_exact[i]));
     }
     ::close(b2_fd);
     fs::remove_all(tmp);
