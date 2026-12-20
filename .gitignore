@@ -7,3 +7,6 @@ build*/
 *.exe
 .cache/
 plan.md
+logs/
+states/
+.promethevs.pids
