@@ -124,9 +124,18 @@ private:
         void release();
     };
 
+    struct PinnedBuf {
+        void* ptr = nullptr;
+        std::size_t cap = 0;
+        void* ensure(std::size_t bytes);
+        void release();
+    };
+
     struct StreamScratch {
         std::mutex mu;
         std::array<ScratchBuf, 10> bufs{};
+        PinnedBuf pinned_h2d{};
+        PinnedBuf pinned_d2h{};
     };
 
     struct DenseVramEntry {

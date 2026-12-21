@@ -3,13 +3,17 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
 #include "formats/b2_format.hpp"
+#include "formats/e2m1_e4m3.hpp"
 #include "gpu/hip_arch.cuh"
 
 namespace promethevs::gpu {
@@ -97,6 +101,33 @@ void HipBackend::ScratchBuf::release() {
     }
 }
 
+void* HipBackend::PinnedBuf::ensure(std::size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (bytes > cap) {
+        if (ptr) {
+            (void)hipHostFree(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+        const std::size_t alloc_sz = (bytes + 4095u) & ~std::size_t(4095u);
+        if (hipHostMalloc(&ptr, alloc_sz, hipHostMallocDefault) != hipSuccess) {
+            ptr = nullptr;
+            cap = 0;
+            return nullptr;
+        }
+        cap = alloc_sz;
+    }
+    return ptr;
+}
+
+void HipBackend::PinnedBuf::release() {
+    if (ptr) {
+        (void)hipHostFree(ptr);
+        ptr = nullptr;
+        cap = 0;
+    }
+}
+
 HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     HIP_CHECK(hipSetDevice(device_id_));
     hipDeviceProp_t prop{};
@@ -134,6 +165,8 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
 HipBackend::~HipBackend() {
     for (auto& sc : scratch_) {
         for (auto& b : sc.bufs) b.release();
+        sc.pinned_h2d.release();
+        sc.pinned_d2h.release();
     }
     for (auto& kv : dense_cache_) {
         if (kv.second.d_wq) (void)hipFree(kv.second.d_wq);
@@ -282,25 +315,48 @@ bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, co
         return true;
     }
 
+    void* d_mem = nullptr;
     while (b2_used_bytes_ + total > b2_budget_bytes_ && !b2_lru_.empty()) {
         auto& victim = b2_lru_.back();
-        if (victim.d_mem) (void)hipFree(victim.d_mem);
+        if (!d_mem && victim.total_bytes == total && victim.d_mem) {
+            // Reuse the evicted VRAM slot in-place (zero hipFree/hipMalloc overhead!).
+            d_mem = victim.d_mem;
+        } else if (victim.d_mem) {
+            (void)hipFree(victim.d_mem);
+        }
         b2_used_bytes_ -= victim.total_bytes;
         b2_map_.erase(victim.key);
         b2_lru_.pop_back();
     }
 
-    void* d_mem = nullptr;
-    if (hipMalloc(&d_mem, total) != hipSuccess) return false;
+    if (!d_mem) {
+        if (hipMalloc(&d_mem, total) != hipSuccess) return false;
+    }
     auto* base = static_cast<uint8_t*>(d_mem);
     const hipStream_t st = as_hip_stream(hip_stream);
-    if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
-        // Contiguous expert record: single DMA transfer!
-        HIP_CHECK(hipMemcpyAsync(base, b2_w1, total, hipMemcpyHostToDevice, st));
-    } else {
-        HIP_CHECK(hipMemcpyAsync(base, b2_w1, s1, hipMemcpyHostToDevice, st));
-        HIP_CHECK(hipMemcpyAsync(base + s1, b2_w2, s2, hipMemcpyHostToDevice, st));
-        HIP_CHECK(hipMemcpyAsync(base + s1 + s2, b2_w3, s1, hipMemcpyHostToDevice, st));
+    // Stage through pinned host memory for full PCIe Gen4 DMA bandwidth (~22 GB/s).
+    const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
+    {
+        std::lock_guard<std::mutex> plk(scratch_[copy_si].mu);
+        void* pbuf = scratch_[copy_si].pinned_h2d.ensure(total);
+        if (pbuf) {
+            auto* pb = static_cast<uint8_t*>(pbuf);
+            if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+                std::memcpy(pb, b2_w1, total);
+            } else {
+                std::memcpy(pb, b2_w1, s1);
+                std::memcpy(pb + s1, b2_w2, s2);
+                std::memcpy(pb + s1 + s2, b2_w3, s1);
+            }
+            HIP_CHECK(hipMemcpyAsync(base, pb, total, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        } else if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+            HIP_CHECK(hipMemcpyAsync(base, b2_w1, total, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(base, b2_w1, s1, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(base + s1, b2_w2, s2, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(base + s1 + s2, b2_w3, s1, hipMemcpyHostToDevice, st));
+        }
     }
 
     b2_lru_.push_front(B2VramEntry{key, d_mem, s1, s2, total});
@@ -356,6 +412,55 @@ void HipBackend::sync_all() {
 }
 
 void HipBackend::act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out) {
+    if (static_cast<std::size_t>(M) * K <= 16384) {
+        const int kb = K / 32;
+        for (int m = 0; m < M; ++m) {
+            const float* xm = x + static_cast<std::size_t>(m) * K;
+            uint8_t* qm = q_out + static_cast<std::size_t>(m) * K;
+            float* sm = s_out + static_cast<std::size_t>(m) * kb;
+            for (int b = 0; b < kb; ++b) {
+                float amax = 1e-4f;
+                for (int i = 0; i < 32; ++i) {
+                    const float av = std::fabs(xm[b * 32 + i]);
+                    if (av > amax) amax = av;
+                }
+                const uint8_t sb = hv41rq::pow2_ceil_ue8m0(amax, 1.0f / 448.0f);
+                const float s = hv41rq::E8M0_TABLE[sb];
+                sm[b] = s;
+                const float inv_s = 1.0f / s;
+                for (int i = 0; i < 32; ++i) {
+                    const float v = xm[b * 32 + i] * inv_s;
+                    if (std::isnan(v)) { qm[b * 32 + i] = 0x7Fu; continue; }
+                    const uint8_t sign = std::signbit(v) ? 0x80u : 0x00u;
+                    const float av = std::fabs(v);
+                    if (av >= 448.0f) { qm[b * 32 + i] = static_cast<uint8_t>(sign | 0x7Eu); continue; }
+                    if (av < 0.015625f) {
+                        const float sc = av * 512.0f;
+                        const float fl = std::floor(sc);
+                        const float fr = sc - fl;
+                        int m3 = static_cast<int>(fl);
+                        if (fr > 0.5f || (fr == 0.5f && (m3 & 1) != 0)) ++m3;
+                        qm[b * 32 + i] = (m3 >= 8) ? static_cast<uint8_t>(sign | 0x08u) : static_cast<uint8_t>(sign | static_cast<uint8_t>(m3));
+                        continue;
+                    }
+                    const uint32_t u = std::bit_cast<uint32_t>(av);
+                    int ef = static_cast<int>((u >> 23) & 0xFFu) - 127;
+                    const uint32_t mf = u & 0x7FFFFFu;
+                    uint32_t m3 = mf >> 20;
+                    const uint32_t rem = mf & 0xFFFFFu;
+                    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u) != 0u)) {
+                        ++m3;
+                        if (m3 == 8u) { m3 = 0u; ++ef; }
+                    }
+                    const int e4 = ef + 7;
+                    qm[b * 32 + i] = (e4 > 15 || (e4 == 15 && m3 == 7u))
+                                         ? static_cast<uint8_t>(sign | 0x7Eu)
+                                         : static_cast<uint8_t>(sign | static_cast<uint8_t>((e4 << 3) | static_cast<int>(m3)));
+                }
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(StreamKind::Lane0);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -372,6 +477,60 @@ void HipBackend::act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, flo
 }
 
 void HipBackend::fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale) {
+    if (static_cast<std::size_t>(M) * K <= 16384) {
+        const int nb = K / block_size;
+        constexpr float kE8M0Floor = 6.0f * 1.1754943508222875e-38f;
+        constexpr float kE4M3Floor = 6.0f * 0.001953125f;
+        for (int m = 0; m < M; ++m) {
+            float* xm = x + static_cast<std::size_t>(m) * K;
+            for (int b = 0; b < nb; ++b) {
+                float* blk = xm + b * block_size;
+                float amax = 0.0f;
+                for (int i = 0; i < block_size; ++i) {
+                    const float av = std::fabs(blk[i]);
+                    if (av > amax) amax = av;
+                }
+                float s_half = 1.0f;
+                if (!e4m3_scale) {
+                    amax = std::max(amax, kE8M0Floor);
+                    const uint8_t sb = hv41rq::pow2_ceil_ue8m0(amax, 1.0f / 12.0f);
+                    s_half = hv41rq::E8M0_TABLE[sb];
+                } else {
+                    amax = std::max(amax, kE4M3Floor);
+                    const float v = amax / 6.0f;
+                    uint8_t sb = 0;
+                    if (v >= 448.0f) { sb = 0x7Eu; }
+                    else if (v < 0.015625f) {
+                        const float sc = v * 512.0f;
+                        const float fl = std::floor(sc);
+                        const float fr = sc - fl;
+                        int m3 = static_cast<int>(fl);
+                        if (fr > 0.5f || (fr == 0.5f && (m3 & 1) != 0)) ++m3;
+                        sb = (m3 >= 8) ? 0x08u : static_cast<uint8_t>(m3);
+                    } else {
+                        const uint32_t u = std::bit_cast<uint32_t>(v);
+                        int ef = static_cast<int>((u >> 23) & 0xFFu) - 127;
+                        const uint32_t mf = u & 0x7FFFFFu;
+                        uint32_t m3 = mf >> 20;
+                        const uint32_t rem = mf & 0xFFFFFu;
+                        if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u) != 0u)) {
+                            ++m3;
+                            if (m3 == 8u) { m3 = 0u; ++ef; }
+                        }
+                        const int e4 = ef + 7;
+                        sb = (e4 > 15 || (e4 == 15 && m3 == 7u)) ? 0x7Eu : static_cast<uint8_t>((e4 << 3) | static_cast<int>(m3));
+                    }
+                    const float s_full = std::max(hv41rq::E4M3_TABLE[sb], 0.001953125f);
+                    s_half = 0.5f * s_full;
+                }
+                const float inv_s = 1.0f / s_half;
+                for (int i = 0; i < block_size; ++i) {
+                    blk[i] = hv41rq::ties_to_even_e2m1_round(blk[i] * inv_s) * s_half;
+                }
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(StreamKind::Lane0);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -700,6 +859,68 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
 void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_sink,
                              const int32_t* topk_idxs, int B, int M, int H, int D, int S, int topk,
                              float softmax_scale, float* out, StreamKind stream) {
+    // Fast OpenMP CPU path for small decode steps (avoids 256 KB H2D + sync + uncoalesced GPU dot).
+    if (B == 1 && M <= 4 && topk <= 512 && D <= 512) {
+        auto bf16_r = [](float v) -> float {
+            if (std::isnan(v)) return v;
+            uint32_t u = std::bit_cast<uint32_t>(v);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            u &= 0xFFFF0000u;
+            return std::bit_cast<float>(u);
+        };
+        for (int m = 0; m < M; ++m) {
+            const int32_t* idx_m = topk_idxs + static_cast<std::size_t>(m) * topk;
+#pragma omp parallel for schedule(static) if (H >= 16)
+            for (int h = 0; h < H; ++h) {
+                const float* q_mh = q + (static_cast<std::size_t>(m) * H + h) * D;
+                float* o_mh = out + (static_cast<std::size_t>(m) * H + h) * D;
+                float m_old = -std::numeric_limits<float>::infinity();
+                float sum_exp = 0.0f;
+                float acc[512];
+                for (int d = 0; d < D; ++d) acc[d] = 0.0f;
+                for (int blk = 0; blk < topk; blk += 64) {
+                    const int blk_end = std::min(blk + 64, topk);
+                    float scores[64];
+                    float m_blk = -std::numeric_limits<float>::infinity();
+                    for (int j = blk; j < blk_end; ++j) {
+                        const int32_t pos = idx_m[j];
+                        if (pos >= 0 && pos < S) {
+                            const float* kv_p = kv + static_cast<std::size_t>(pos) * D;
+                            float dot = 0.0f;
+                            for (int d = 0; d < D; ++d) dot += q_mh[d] * kv_p[d];
+                            const float sc = dot * softmax_scale;
+                            scores[j - blk] = sc;
+                            if (sc > m_blk) m_blk = sc;
+                        } else {
+                            scores[j - blk] = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                    const float m_new = std::max(m_old, m_blk);
+                    if (std::isfinite(m_new)) {
+                        const float rescale = std::isfinite(m_old) ? std::exp(m_old - m_new) : 0.0f;
+                        sum_exp *= rescale;
+                        for (int d = 0; d < D; ++d) acc[d] *= rescale;
+                        for (int j = blk; j < blk_end; ++j) {
+                            const int32_t pos = idx_m[j];
+                            if (pos >= 0 && pos < S) {
+                                const float p = bf16_r(std::exp(scores[j - blk] - m_new));
+                                sum_exp += p;
+                                const float* kv_p = kv + static_cast<std::size_t>(pos) * D;
+                                for (int d = 0; d < D; ++d) acc[d] += p * kv_p[d];
+                            }
+                        }
+                        m_old = m_new;
+                    }
+                }
+                if (attn_sink) {
+                    sum_exp += std::isfinite(m_old) ? std::exp(attn_sink[h] - m_old) : 1.0f;
+                }
+                const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+                for (int d = 0; d < D; ++d) o_mh[d] = acc[d] * inv_sum;
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -729,6 +950,65 @@ void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_
 void HipBackend::hc_split_sinkhorn(const float* mixes, const float* hc_scale, const float* hc_base,
                                    int N_tok, int hc_mult, int iters, float eps,
                                    float* pre_out, float* post_out, float* comb_out, StreamKind stream) {
+    if (N_tok <= 32) {
+        const int comb_sz = hc_mult * hc_mult;
+        const int stride = 2 * hc_mult + comb_sz;
+        const float s_pre = hc_scale ? hc_scale[0] : 1.0f;
+        const float s_post = hc_scale ? hc_scale[1] : 1.0f;
+        const float s_comb = hc_scale ? hc_scale[2] : 1.0f;
+        for (int t = 0; t < N_tok; ++t) {
+            const float* mt = mixes + static_cast<std::size_t>(t) * stride;
+            float* pre_t = pre_out + static_cast<std::size_t>(t) * hc_mult;
+            float* post_t = post_out + static_cast<std::size_t>(t) * hc_mult;
+            float* comb_t = comb_out + static_cast<std::size_t>(t) * comb_sz;
+            for (int i = 0; i < hc_mult; ++i) {
+                const float b_pre = hc_base ? hc_base[i] : 0.0f;
+                const float b_post = hc_base ? hc_base[hc_mult + i] : 0.0f;
+                pre_t[i] = 1.0f / (1.0f + std::exp(-(mt[i] * s_pre + b_pre))) + eps;
+                post_t[i] = 2.0f / (1.0f + std::exp(-(mt[hc_mult + i] * s_post + b_post)));
+            }
+            for (int r = 0; r < hc_mult; ++r) {
+                float rmax = -std::numeric_limits<float>::infinity();
+                for (int c = 0; c < hc_mult; ++c) {
+                    const int idx = r * hc_mult + c;
+                    const float b_c = hc_base ? hc_base[2 * hc_mult + idx] : 0.0f;
+                    const float v = mt[2 * hc_mult + idx] * s_comb + b_c;
+                    comb_t[idx] = v;
+                    if (v > rmax) rmax = v;
+                }
+                float rsum = 0.0f;
+                for (int c = 0; c < hc_mult; ++c) {
+                    const int idx = r * hc_mult + c;
+                    const float ev = std::exp(comb_t[idx] - rmax);
+                    comb_t[idx] = ev;
+                    rsum += ev;
+                }
+                const float inv = 1.0f / rsum;
+                for (int c = 0; c < hc_mult; ++c) comb_t[r * hc_mult + c] = comb_t[r * hc_mult + c] * inv + eps;
+            }
+            for (int c = 0; c < hc_mult; ++c) {
+                float csum = 0.0f;
+                for (int r = 0; r < hc_mult; ++r) csum += comb_t[r * hc_mult + c];
+                const float inv = 1.0f / (csum + eps);
+                for (int r = 0; r < hc_mult; ++r) comb_t[r * hc_mult + c] *= inv;
+            }
+            for (int it = 1; it < iters; ++it) {
+                for (int r = 0; r < hc_mult; ++r) {
+                    float rsum = 0.0f;
+                    for (int c = 0; c < hc_mult; ++c) rsum += comb_t[r * hc_mult + c];
+                    const float inv = 1.0f / (rsum + eps);
+                    for (int c = 0; c < hc_mult; ++c) comb_t[r * hc_mult + c] *= inv;
+                }
+                for (int c = 0; c < hc_mult; ++c) {
+                    float csum = 0.0f;
+                    for (int r = 0; r < hc_mult; ++r) csum += comb_t[r * hc_mult + c];
+                    const float inv = 1.0f / (csum + eps);
+                    for (int r = 0; r < hc_mult; ++r) comb_t[r * hc_mult + c] *= inv;
+                }
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -756,6 +1036,24 @@ void HipBackend::hc_split_sinkhorn(const float* mixes, const float* hc_scale, co
 }
 
 void HipBackend::rmsnorm(const float* x, const float* w, int M, int D, float eps, float* out, StreamKind stream) {
+    if (M <= 8) {
+        for (int m = 0; m < M; ++m) {
+            const float* xm = x + static_cast<std::size_t>(m) * D;
+            float* om = out + static_cast<std::size_t>(m) * D;
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double v = static_cast<double>(xm[d]);
+                ss += v * v;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(eps)));
+            if (w) {
+                for (int d = 0; d < D; ++d) om[d] = xm[d] * inv * w[d];
+            } else {
+                for (int d = 0; d < D; ++d) om[d] = xm[d] * inv;
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -794,6 +1092,40 @@ void HipBackend::yarn_rope(float* x, const float* freqs_cos, const float* freqs_
 
 void HipBackend::moe_gate_topk(const float* logits, const float* bias, int M, int E, int topk,
                                float route_scale, float* weights_out, int32_t* idx_out, StreamKind stream) {
+    if (M <= 32) {
+        std::vector<float> scores(static_cast<std::size_t>(E));
+        std::vector<float> sel(static_cast<std::size_t>(E));
+        for (int m = 0; m < M; ++m) {
+            const float* lm = logits + static_cast<std::size_t>(m) * E;
+            for (int e = 0; e < E; ++e) {
+                const float lv = lm[e];
+                const float sp = (lv > 20.0f) ? lv : std::log1p(std::exp(lv));
+                const float sc = std::sqrt(std::max(sp, 0.0f));
+                scores[static_cast<std::size_t>(e)] = sc;
+                sel[static_cast<std::size_t>(e)] = sc + (bias ? bias[e] : 0.0f);
+            }
+            float wsum = 0.0f;
+            for (int k = 0; k < topk; ++k) {
+                int best_e = 0;
+                float best_v = -std::numeric_limits<float>::infinity();
+                for (int e = 0; e < E; ++e) {
+                    if (sel[static_cast<std::size_t>(e)] > best_v) {
+                        best_v = sel[static_cast<std::size_t>(e)];
+                        best_e = e;
+                    }
+                }
+                sel[static_cast<std::size_t>(best_e)] = -std::numeric_limits<float>::infinity();
+                idx_out[static_cast<std::size_t>(m) * topk + k] = best_e;
+                weights_out[static_cast<std::size_t>(m) * topk + k] = scores[static_cast<std::size_t>(best_e)];
+                wsum += scores[static_cast<std::size_t>(best_e)];
+            }
+            const float inv = (wsum > 0.0f) ? (route_scale / wsum) : 0.0f;
+            for (int k = 0; k < topk; ++k) {
+                weights_out[static_cast<std::size_t>(m) * topk + k] *= inv;
+            }
+        }
+        return;
+    }
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
