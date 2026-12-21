@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -950,7 +953,7 @@ bool DeepSeekV41Model::restore_fp4_from_plane(int layer, int expert,
     uint8_t* codes[3] = {c1.data(), c2.data(), c3.data()};
     uint8_t* scales[3] = {s1.data(), s2.data(), s3.data()};
 
-    return hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 0, true, &plane_store_->cb) == 0;
+    return hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 0, false, &plane_store_->cb) == 0;
 }
 
 void DeepSeekV41Model::run_engram(int engram_idx, const ForwardState& state,
@@ -1224,11 +1227,19 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     std::vector<float> o_lora(static_cast<std::size_t>(seqlen) * cfg_.o_lora_rank);
     std::vector<float> sub_out(static_cast<std::size_t>(seqlen) * D);
 
+    const bool do_prof = (std::getenv("PROMETHEVS_PROFILE") != nullptr);
+    using clk = std::chrono::steady_clock;
+    const auto t_fwd0 = clk::now();
+    double ms_engram = 0, ms_hc = 0, ms_attn = 0, ms_gate = 0, ms_exp = 0, ms_shared = 0, ms_head = 0;
+
     for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto tl0 = clk::now();
         auto eng_it = engram_layer_map_.find(l);
         if (eng_it != engram_layer_map_.end()) {
             run_engram(eng_it->second, state, token_ids, seqlen, start_pos, h.data(), stream);
         }
+        const auto tl1 = clk::now();
+        ms_engram += std::chrono::duration<double, std::milli>(tl1 - tl0).count();
 
         if (out_main_hidden) {
             auto tgt_it = std::find(cfg_.dspark_target_layer_ids.begin(),
@@ -1253,8 +1264,11 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const auto& lw = layers_[static_cast<std::size_t>(l)];
         auto& lk = state.layers[static_cast<std::size_t>(l)];
 
+        const auto ta0 = clk::now();
         run_hc_pre(lw.attn_hc_mix, lw.attn_hc_scale, lw.attn_hc_base,
                    h.data(), seqlen, pre_out, post_out, comb_out, h_in, stream);
+        const auto ta1 = clk::now();
+        ms_hc += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
 
         backend_->rmsnorm(h_in.data(), lw.attn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
 
@@ -1364,6 +1378,8 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
 
         apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        const auto ta2 = clk::now();
+        ms_attn += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
 
         run_hc_pre(lw.ffn_hc_mix, lw.ffn_hc_scale, lw.ffn_hc_base,
                    h.data(), seqlen, pre_out, post_out, comb_out, h_in, stream);
@@ -1381,6 +1397,8 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                 lw.gate_bias.empty() ? nullptr : lw.gate_bias.data(),
                                 seqlen, E, K_act, cfg_.route_scale,
                                 route_w.data(), route_idx.data(), stream);
+        const auto tg1 = clk::now();
+        ms_gate += std::chrono::duration<double, std::milli>(tg1 - ta2).count();
 
         std::fill(sub_out.begin(), sub_out.end(), 0.0f);
 
@@ -1494,6 +1512,8 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             }
         }
 
+        const auto te1 = clk::now();
+        ms_exp += std::chrono::duration<double, std::milli>(te1 - tg1).count();
         {
             std::vector<float> sg(static_cast<std::size_t>(seqlen) * FF);
             std::vector<float> su(static_cast<std::size_t>(seqlen) * FF);
@@ -1509,10 +1529,19 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 sub_out[i] += so[i];
             }
         }
+        const auto ts1 = clk::now();
+        ms_shared += std::chrono::duration<double, std::milli>(ts1 - te1).count();
 
         apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        if (do_prof && (l == 0 || l == 1 || l == 10 || l == 39)) {
+            std::fprintf(stderr, "[profile] L=%d/%d seq=%d mode=%s cum_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f sh=%.1f)\n",
+                         l, cfg_.n_layers, seqlen, mode == ExecMode::Cheap ? "cheap" : "exact",
+                         std::chrono::duration<double, std::milli>(clk::now() - t_fwd0).count(),
+                         ms_engram, ms_hc, ms_attn, ms_gate, ms_exp, ms_shared);
+        }
     }
 
+    const auto th0 = clk::now();
     std::vector<float> h_final(static_cast<std::size_t>(seqlen) * D, 0.0f);
     const float inv_hc = 1.0f / static_cast<float>(hc);
     for (int t = 0; t < seqlen; ++t) {
@@ -1527,6 +1556,13 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     backend_->rmsnorm(h_final.data(), norm_weight_.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
     out_logits.resize(static_cast<std::size_t>(seqlen) * cfg_.vocab_size);
     run_linear(head_weight_, norm_buf.data(), seqlen, out_logits.data(), stream);
+    ms_head = std::chrono::duration<double, std::milli>(clk::now() - th0).count();
+    if (do_prof) {
+        std::fprintf(stderr, "[profile] DONE seq=%d pos=%d mode=%s total_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f sh=%.1f head=%.1f)\n",
+                     seqlen, start_pos, mode == ExecMode::Cheap ? "cheap" : "exact",
+                     std::chrono::duration<double, std::milli>(clk::now() - t_fwd0).count(),
+                     ms_engram, ms_hc, ms_attn, ms_gate, ms_exp, ms_shared, ms_head);
+    }
 
     state.seq_pos = start_pos + seqlen;
 }
@@ -1544,6 +1580,11 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
         state.init(cfg_);
     }
     const auto& dw = mtp_layers_[0];
+    if (dw.routed_fp4.empty() || dw.markov_u.empty() || dw.markov_v.empty() || dw.conf_w.empty()) {
+        out_tokens.clear();
+        out_conf.clear();
+        return;
+    }
     const int D = cfg_.hidden_size;
     const int FF = cfg_.moe_intermediate_size;
     const int H = cfg_.n_heads;
