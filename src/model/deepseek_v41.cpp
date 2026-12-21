@@ -81,6 +81,30 @@ inline float swiglu_scalar(float gate, float up, float limit) {
     return (gate * sig) * up;
 }
 
+inline void apply_rope_interleaved_tail(float* x,
+                                        const float* freqs_cos,
+                                        const float* freqs_sin,
+                                        int S, int H, int rd, int stride_d,
+                                        bool inverse) {
+    const int half = rd / 2;
+    const int tail_off = stride_d - rd;
+    for (int s = 0; s < S; ++s) {
+        const float* cs = freqs_cos + static_cast<std::size_t>(s) * half;
+        const float* sn = freqs_sin + static_cast<std::size_t>(s) * half;
+        for (int h = 0; h < H; ++h) {
+            float* xh = x + (static_cast<std::size_t>(s) * H + h) * stride_d + tail_off;
+            for (int i = 0; i < half; ++i) {
+                const float x0 = xh[2 * i];
+                const float x1 = xh[2 * i + 1];
+                const float c = cs[i];
+                const float sv = inverse ? -sn[i] : sn[i];
+                xh[2 * i] = x0 * c - x1 * sv;
+                xh[2 * i + 1] = x0 * sv + x1 * c;
+            }
+        }
+    }
+}
+
 inline void matmul_f32_nt(const float* a, const float* w, int M, int N, int K, float* out) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (static_cast<long long>(M) * N >= 1024)
@@ -479,7 +503,7 @@ void DeepSeekV41Model::precompute_yarn_rope() {
                 inv_freq[i] = base;
             }
         }
-        const float mscale = (orig_len > 0 && factor > 1.0f)
+        const float mscale = (!cfg_.v41_1214_exact && orig_len > 0 && factor > 1.0f)
                                  ? static_cast<float>(0.1 * std::log(static_cast<double>(factor)) + 1.0)
                                  : 1.0f;
         for (int pos = 0; pos < max_s; ++pos) {
@@ -1008,7 +1032,8 @@ void DeepSeekV41Model::run_engram(int engram_idx, const ForwardState& state,
                         const int col = ng_idx * n_heads + hh;
                         const int64_t prime = eng.primes[static_cast<std::size_t>(col)];
                         const int64_t off = eng.offsets[static_cast<std::size_t>(col)];
-                        const int64_t row = (static_cast<int64_t>(rolling) % prime) + off;
+                        const int64_t rem = ((static_cast<int64_t>(rolling) % prime) + prime) % prime;
+                        const int64_t row = rem + off;
                         const uint8_t* q_row = eng.table_q_ptr + static_cast<std::size_t>(row) * hd;
                         float* dst = emb_buf.data() + static_cast<std::size_t>(t) * in_dim +
                                      static_cast<std::size_t>(col) * hd;
@@ -1128,7 +1153,22 @@ void DeepSeekV41Model::run_hc_pre(const std::vector<float>& mix_w,
     const int mix_rows = 2 * hc + hc * hc;
 
     std::vector<float> mixes(static_cast<std::size_t>(N_tok) * mix_rows);
-    matmul_f32_nt(h, mix_w.data(), N_tok, mix_rows, hc * D, mixes.data());
+    if (cfg_.v41_1214_exact) {
+        // Exact DeepSeek-V4.1-Flash-1214 Block.hc_mixes: normalize flattened [hc*D] per token by rsqrt.
+        const int flat_d = hc * D;
+        std::vector<float> h_norm(static_cast<std::size_t>(N_tok) * flat_d);
+        for (int t = 0; t < N_tok; ++t) {
+            const float* src = h + static_cast<std::size_t>(t) * flat_d;
+            float* dst = h_norm.data() + static_cast<std::size_t>(t) * flat_d;
+            double ss = 0.0;
+            for (int i = 0; i < flat_d; ++i) ss += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+            const float rsqrt = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(flat_d)) + cfg_.norm_eps);
+            for (int i = 0; i < flat_d; ++i) dst[i] = src[i] * rsqrt;
+        }
+        matmul_f32_nt(h_norm.data(), mix_w.data(), N_tok, mix_rows, flat_d, mixes.data());
+    } else {
+        matmul_f32_nt(h, mix_w.data(), N_tok, mix_rows, hc * D, mixes.data());
+    }
 
     pre_out.resize(static_cast<std::size_t>(N_tok) * hc);
     post_out.resize(static_cast<std::size_t>(N_tok) * hc);
@@ -1229,6 +1269,44 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     std::vector<float> o_lora(static_cast<std::size_t>(seqlen) * cfg_.o_lora_rank);
     std::vector<float> sub_out(static_cast<std::size_t>(seqlen) * D);
 
+    // For DeepSeek-V4.1-Flash-1214 staggered HC pre_mix (initialized to one-hot [1, 0, ...]).
+    std::vector<float> cur_pre_mix(static_cast<std::size_t>(seqlen) * hc, 0.0f);
+    for (int t = 0; t < seqlen; ++t) {
+        cur_pre_mix[static_cast<std::size_t>(t) * hc] = 1.0f;
+    }
+    auto collapse_hc = [&](const float* h_in_ptr, const float* pm_ptr, std::vector<float>& out_d) {
+        out_d.assign(static_cast<std::size_t>(seqlen) * D, 0.0f);
+        for (int t = 0; t < seqlen; ++t) {
+            float* dst = out_d.data() + static_cast<std::size_t>(t) * D;
+            for (int m = 0; m < hc; ++m) {
+                const float w = pm_ptr[static_cast<std::size_t>(t) * hc + m];
+                const float* hm = h_in_ptr + (static_cast<std::size_t>(t) * hc + m) * D;
+                for (int d = 0; d < D; ++d) dst[d] += w * hm[d];
+            }
+        }
+    };
+    auto apply_hc_post_1214 = [&](const float* comb, const float* post, const float* sub, float* h_ptr) {
+        // y[out] = post[out] * sub + sum_{in} comb[in * hc + out] * residual[in]
+        std::vector<float> h_new(static_cast<std::size_t>(hc) * D);
+        for (int t = 0; t < seqlen; ++t) {
+            const float* ct = comb + static_cast<std::size_t>(t) * hc * hc;
+            const float* pt = post + static_cast<std::size_t>(t) * hc;
+            const float* st = sub + static_cast<std::size_t>(t) * D;
+            float* ht = h_ptr + static_cast<std::size_t>(t) * hc * D;
+            for (int out_m = 0; out_m < hc; ++out_m) {
+                float* dst = h_new.data() + static_cast<std::size_t>(out_m) * D;
+                const float pm = pt[out_m];
+                for (int d = 0; d < D; ++d) dst[d] = pm * st[d];
+                for (int in_k = 0; in_k < hc; ++in_k) {
+                    const float c_in_out = ct[in_k * hc + out_m];
+                    const float* hk = ht + static_cast<std::size_t>(in_k) * D;
+                    for (int d = 0; d < D; ++d) dst[d] += c_in_out * hk[d];
+                }
+            }
+            std::memcpy(ht, h_new.data(), static_cast<std::size_t>(hc) * D * sizeof(float));
+        }
+    };
+
     const bool do_prof = (std::getenv("PROMETHEVS_PROFILE") != nullptr);
     using clk = std::chrono::steady_clock;
     const auto t_fwd0 = clk::now();
@@ -1269,6 +1347,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const auto ta0 = clk::now();
         run_hc_pre(lw.attn_hc_mix, lw.attn_hc_scale, lw.attn_hc_base,
                    h.data(), seqlen, pre_out, post_out, comb_out, h_in, stream);
+        if (cfg_.v41_1214_exact) {
+            collapse_hc(h.data(), cur_pre_mix.data(), h_in);
+        }
         const auto ta1 = clk::now();
         ms_hc += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
 
@@ -1282,19 +1363,33 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const float* cos_tbl = (cr > 0) ? comp_rope_cos_.data() : rope_cos_.data();
         const float* sin_tbl = (cr > 0) ? comp_rope_sin_.data() : rope_sin_.data();
 
-        backend_->yarn_rope(q.data(),
-                            cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            1, seqlen, H, RD, HD, false, stream);
+        if (cfg_.v41_1214_exact) {
+            apply_rope_interleaved_tail(q.data(),
+                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        seqlen, H, RD, HD, false);
+        } else {
+            backend_->yarn_rope(q.data(),
+                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                1, seqlen, H, RD, HD, false, stream);
+        }
 
         run_linear(lw.wkv, norm_buf.data(), seqlen, kv_new.data(), stream);
         if (!lw.kv_norm.empty()) {
             backend_->rmsnorm(kv_new.data(), lw.kv_norm.data(), seqlen, HD, cfg_.norm_eps, kv_new.data(), stream);
         }
-        backend_->yarn_rope(kv_new.data(),
-                            cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            1, seqlen, 1, RD, HD, false, stream);
+        if (cfg_.v41_1214_exact) {
+            apply_rope_interleaved_tail(kv_new.data(),
+                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        seqlen, 1, RD, HD, false);
+        } else {
+            backend_->yarn_rope(kv_new.data(),
+                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                1, seqlen, 1, RD, HD, false, stream);
+        }
 
         {
             std::vector<uint8_t> kv_q(static_cast<std::size_t>(seqlen) * HD);
@@ -1370,21 +1465,37 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                               topk_idxs.data(), 1, seqlen, H, HD, S_win, topk,
                               softmax_scale, attn_out.data(), stream);
 
-        backend_->yarn_rope(attn_out.data(),
-                            cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                            1, seqlen, H, RD, HD, true, stream);
+        if (cfg_.v41_1214_exact) {
+            apply_rope_interleaved_tail(attn_out.data(),
+                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                        seqlen, H, RD, HD, true);
+        } else {
+            backend_->yarn_rope(attn_out.data(),
+                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                1, seqlen, H, RD, HD, true, stream);
+        }
 
         o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
         run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
         run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
 
-        apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        std::vector<float> attn_pre_saved;
+        if (cfg_.v41_1214_exact) {
+            attn_pre_saved = pre_out;
+            apply_hc_post_1214(comb_out.data(), post_out.data(), sub_out.data(), h.data());
+        } else {
+            apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        }
         const auto ta2 = clk::now();
         ms_attn += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
 
         run_hc_pre(lw.ffn_hc_mix, lw.ffn_hc_scale, lw.ffn_hc_base,
                    h.data(), seqlen, pre_out, post_out, comb_out, h_in, stream);
+        if (cfg_.v41_1214_exact) {
+            collapse_hc(h.data(), attn_pre_saved.data(), h_in);
+        }
 
         backend_->rmsnorm(h_in.data(), lw.ffn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
 
@@ -1534,7 +1645,12 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const auto ts1 = clk::now();
         ms_shared += std::chrono::duration<double, std::milli>(ts1 - te1).count();
 
-        apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        if (cfg_.v41_1214_exact) {
+            apply_hc_post_1214(comb_out.data(), post_out.data(), sub_out.data(), h.data());
+            cur_pre_mix = pre_out;
+        } else {
+            apply_hc_post(comb_out.data(), post_out.data(), sub_out.data(), h.data(), seqlen, hc, D);
+        }
         if (do_prof && (l == 0 || l == 1 || l == 10 || l == 39)) {
             std::fprintf(stderr, "[profile] L=%d/%d seq=%d mode=%s cum_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f sh=%.1f)\n",
                          l, cfg_.n_layers, seqlen, mode == ExecMode::Cheap ? "cheap" : "exact",
@@ -1545,13 +1661,17 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
 
     const auto th0 = clk::now();
     std::vector<float> h_final(static_cast<std::size_t>(seqlen) * D, 0.0f);
-    const float inv_hc = 1.0f / static_cast<float>(hc);
-    for (int t = 0; t < seqlen; ++t) {
-        float* dst = h_final.data() + static_cast<std::size_t>(t) * D;
-        for (int m = 0; m < hc; ++m) {
-            const float* hm = h.data() + (static_cast<std::size_t>(t) * hc + m) * D;
-            for (int d = 0; d < D; ++d) {
-                dst[d] += hm[d] * inv_hc;
+    if (cfg_.v41_1214_exact) {
+        collapse_hc(h.data(), cur_pre_mix.data(), h_final);
+    } else {
+        const float inv_hc = 1.0f / static_cast<float>(hc);
+        for (int t = 0; t < seqlen; ++t) {
+            float* dst = h_final.data() + static_cast<std::size_t>(t) * D;
+            for (int m = 0; m < hc; ++m) {
+                const float* hm = h.data() + (static_cast<std::size_t>(t) * hc + m) * D;
+                for (int d = 0; d < D; ++d) {
+                    dst[d] += hm[d] * inv_hc;
+                }
             }
         }
     }

@@ -82,6 +82,7 @@ struct MoEModelConfig {
     int engram_compressed_vocab_size = 129280;
 
     int max_seq_len = 4096;
+    bool v41_1214_exact = false;
     ExpertWeightFormat expert_format = ExpertWeightFormat::FP4_E2M1_E8M0;
 
     static MoEModelConfig deepseek_v41_flash_1017() {
@@ -193,6 +194,7 @@ struct MoEModelConfig {
         cfg.engram_pad_token_id = 2;
         cfg.engram_compressed_vocab_size = 99092;
         cfg.max_seq_len = 4096;
+        cfg.v41_1214_exact = true;
         return cfg;
     }
 

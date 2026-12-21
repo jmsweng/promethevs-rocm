@@ -511,6 +511,12 @@ int main(int argc, char** argv) {
         std::size_t emitted_bytes = 0;
         std::vector<int32_t> gen_ids;
 
+        const auto orig_scf = scheduler.corrector().config();
+        if (req.scf_margin >= 0.0f) {
+            auto tmp_scf = orig_scf;
+            tmp_scf.margin_threshold = req.scf_margin;
+            scheduler.corrector().set_config(tmp_scf);
+        }
         auto res = scheduler.generate(
             prompt_ids,
             req.n_predict,
@@ -534,6 +540,9 @@ int main(int argc, char** argv) {
                     on_piece(piece);
                 }
             });
+        if (req.scf_margin >= 0.0f) {
+            scheduler.corrector().set_config(orig_scf);
+        }
 
         out_full_text = decoded_accum;
         out_timings.prompt_n = static_cast<int>(prompt_ids.size());
