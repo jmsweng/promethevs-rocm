@@ -1268,6 +1268,14 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     std::vector<float> attn_out(static_cast<std::size_t>(seqlen) * H * HD);
     std::vector<float> o_lora(static_cast<std::size_t>(seqlen) * cfg_.o_lora_rank);
     std::vector<float> sub_out(static_cast<std::size_t>(seqlen) * D);
+    struct ExactRestoreSlot {
+        std::vector<uint8_t> pl_buf;
+        std::vector<uint8_t> c1, s1, c2, s2, c3, s3;
+        std::vector<float> x;
+        std::vector<float> rw;
+        std::vector<int> toks;
+    };
+    std::vector<ExactRestoreSlot> exact_pool;
 
     // For DeepSeek-V4.1-Flash-1214 staggered HC pre_mix (initialized to one-hot [1, 0, ...]).
     std::vector<float> cur_pre_mix(static_cast<std::size_t>(seqlen) * hc, 0.0f);
@@ -1861,15 +1869,6 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             // Fast zero-page-fault parallel AVX2 restore + batched GPU exact FP4 SwiGLU:
             // Reuse pre-allocated host buffers across all 40 layers (eliminates mmap/munmap page-fault storms!),
             // overlap shared_experts with 16-core AVX2 restore, and run 1 batched GPU call per layer!
-            struct ExactRestoreSlot {
-                std::vector<uint8_t> pl_buf;
-                std::vector<uint8_t> c1, s1, c2, s2, c3, s3;
-                std::vector<float> x;
-                std::vector<float> rw;
-                std::vector<int> toks;
-            };
-            thread_local std::vector<ExactRestoreSlot> exact_pool;
-
             struct ExactTask {
                 int eid = 0;
                 const std::vector<TokAssign>* grp = nullptr;
