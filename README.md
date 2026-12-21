@@ -4,6 +4,13 @@ A standalone Linux + AMD ROCm/HIP C++20 implementation of **Compress-then-Correc
 
 Targets the **AMD Radeon AI PRO R9700 (`gfx1201`)** with RDNA 4 FP8 WMMA kernels and includes multi-arch fallbacks for other ROCm GPUs (`gfx11xx`, `gfx1151`, `gfx90a`, `gfx942`), plus an AVX2 CPU backend and raw Linux `io_uring` (`O_DIRECT`) expert streaming.
 
+> **Expected Speed (`DeepSeek-V4.1-Flash-1214`, 510 GB MoE on R9700 32 GiB + 62 GiB RAM + dual NVMe ~6–7 GB/s):**
+> - **Full FP4-equivalent precision (`--scf-margin 0.45`, default):** **~1.3–2.1 tok/s** typical/cold (up to **~3.1 tok/s** warm), bounded primarily by NVMe read throughput for `plv1` correction planes.
+> - **Near-tie SCF (`--scf-margin 0.10`):** **~1.6–2.5 tok/s** (5/5 answer match vs `0.45` in multi-subject tests).
+> - **Pure 2-bit `b2` only (`--scf-margin 0.00`, no FP4 checks):** **~2.4 tok/s** cold, **~4.0–6.2 tok/s** warm (up to **~20 tok/s** when fully VRAM-resident).
+>
+> See [Benchmarks & Tuning](#benchmarks--tuning-deepseek-v41-flash-1214) below for full threshold sweeps and hardware bottleneck details.
+
 ## Key Features
 
 - **Model Support:** `DeepSeek-V4.1-Flash-1214` (and `1017` compatibility) behind modular `MoEModel` traits (`src/model/moe_traits.hpp`).
