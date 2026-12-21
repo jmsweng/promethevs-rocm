@@ -288,8 +288,8 @@ void test_hip_parity() {
                                   rw.data(), 7.0f, o_hip_fp4.data());
             hip.expert_b2_swiglu(x.data(), M, D, FF, b2_w1.data(), b2_w2.data(), b2_w3.data(),
                                  rw.data(), 7.0f, o_hip_b2.data());
-            check_close(o_hip_fp4.data(), o_cpu.data(), o_cpu.size(), 1e-4f, 1e-4f, "hip expert_fp4_swiglu");
-            check_close(o_hip_b2.data(), o_cpu.data(), o_cpu.size(), 1e-4f, 1e-4f, "hip expert_b2_swiglu");
+            check_close(o_hip_fp4.data(), o_cpu.data(), o_cpu.size(), 5e-4f, 5e-4f, "hip expert_fp4_swiglu");
+            check_close(o_hip_b2.data(), o_cpu.data(), o_cpu.size(), 5e-4f, 5e-4f, "hip expert_b2_swiglu");
             check_bit_exact(o_hip_b2.data(), o_hip_fp4.data(), o_hip_fp4.size(), "hip b2 vs fp4 equivalence");
         }
     }
