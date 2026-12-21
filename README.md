@@ -8,6 +8,7 @@ Targets the **AMD Radeon AI PRO R9700 (`gfx1201`)** with RDNA 4 FP8 WMMA kernels
 > - **Full FP4-equivalent precision (`--scf-margin 0.45`, default):** **~1.3–2.1 tok/s** typical/cold (up to **~3.1 tok/s** warm), bounded primarily by NVMe read throughput for `plv1` correction planes.
 > - **Near-tie SCF (`--scf-margin 0.10`):** **~1.6–2.5 tok/s** (5/5 answer match vs `0.45` in multi-subject tests).
 > - **Pure 2-bit `b2` only (`--scf-margin 0.00`, no FP4 checks):** **~2.4 tok/s** cold, **~4.0–6.2 tok/s** warm (up to **~20 tok/s** when fully VRAM-resident).
+> - **Prefill (`--prompt-exact`, default):** **~2–3 tok/s** cold (`~9–13s` for ~25–30 prompt tokens), **~0.15–0.30s** on warm prefix-cache hits. Long prompts (thousands of tokens) trigger full `plv1` NVMe restoration (~60–90s+); pass `--no-prompt-exact` for faster 2-bit `b2` prefill.
 >
 > See [Benchmarks & Tuning](#benchmarks--tuning-deepseek-v41-flash-1214) below for full threshold sweeps and hardware bottleneck details.
 
@@ -152,6 +153,14 @@ OMP_NUM_THREADS=16  # Full 16-core AVX2 plv1 restore parallelism
 | **Math** (`17 * 24 + 13`) | 1.15 tok/s (`41.9s`) | **1.53 tok/s** (`31.3s`) | **+33%** faster; identical arithmetic (`408`) |
 | **Science** (*"Why is the sky blue?"*) | 1.21 tok/s (`39.6s`) | **1.28 tok/s** (`37.4s`) | **+6%** faster; clean `</think>` |
 | **History** (Apollo 11) | **2.12 tok/s** (`ov=0`, 48 tok) | 1.33 tok/s (`ov=2`, 36 tok) | Both right (`1969; Neil Armstrong.`) |
+
+#### 4. Prefill Latency (`--prompt-exact` FP4 prefill, dual NVMe)
+
+| Scenario | Prompt Length | Prefill Time | Effective Rate | Notes |
+|---|---:|---:|---:|---|
+| **Cold short prompt** (e.g. Science / History / Math) | ~20–30 tok | `9.0–13.0s` | **~2–3 tok/s** | Restores `plv1` from NVMe for prompt tokens |
+| **Warm prefix-cache hit** (multi-turn / shared prefix) | ~20–30 tok | `0.15–0.30s` | **~100+ tok/s** | Reuses cached KV + `comp_kv` state |
+| **Very long prompt** (e.g. Open WebUI w/ tools) | ~4,000+ tok | `60–90s+` | — | Touches most of the 160 GiB `plv1` store; use `--no-prompt-exact` to prefill in 2-bit `b2` |
 
 ### Hardware Bottleneck Summary
 
