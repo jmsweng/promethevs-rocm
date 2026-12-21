@@ -253,9 +253,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         tools = body.get("tools")
         stream = bool(body.get("stream", False))
-        max_tokens = int(body.get("max_tokens", 512))
+        max_tokens = int(body.get("max_tokens") or 512)
         model_name = body.get("model", MODEL_ID)
-        scf_margin = float(body.get("scf_margin", -1.0))
+        scf_margin = float(body.get("scf_margin") if body.get("scf_margin") is not None else -1.0)
 
         prompt = encode_messages(messages, tools=tools, thinking=True)
         eng_payload = {
@@ -317,7 +317,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
 
         # Streaming SSE
-        data = json.dumps(eng_payload).encode("utf-8")
+        data = json.dumps(eng_payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{ENGINE_URL}/completion",
             data=data,
@@ -353,7 +353,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         )
 
         try:
-            for raw_line in upstream:
+            while True:
+                raw_line = upstream.readline()
+                if not raw_line:
+                    break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
