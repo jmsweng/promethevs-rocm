@@ -83,6 +83,7 @@ public:
         int fd = -1;
         std::unordered_map<uint32_t, PlaneIndexLoc> index;
         hv41pl::Codebook cb = hv41pl::default_codebook();
+        std::unique_ptr<hv41pl::Tables> tables;
         ~PlaneStore();
     };
 

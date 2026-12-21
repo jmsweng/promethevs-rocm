@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #ifdef _OPENMP
@@ -606,7 +607,8 @@ inline int restore_groups(
 inline int restore_matrix(
     const uint8_t* b2sec, const uint8_t* plsec,
     uint32_t N, uint32_t K, uint8_t* codes, uint8_t* scales,
-    int nthreads = 0, bool check_pair = true, const Codebook* cb = nullptr) {
+    int nthreads = 0, bool check_pair = true, const Codebook* cb = nullptr,
+    const Tables* prebuilt_tab = nullptr) {
     if (N % 8 != 0 || K % 32 != 0) return 1;
 
     SecHdr hdr;
@@ -644,7 +646,13 @@ inline int restore_matrix(
         if (b2_ph != hdr.b2_payload_hash) return 1;
     }
 
-    const Tables tab(use_cb);
+    std::unique_ptr<Tables> owned_tab;
+    const Tables* tab_ptr = prebuilt_tab;
+    if (!tab_ptr) {
+        owned_tab = std::make_unique<Tables>(use_cb);
+        tab_ptr = owned_tab.get();
+    }
+    const Tables& tab = *tab_ptr;
     const int nt = detail::clamp_threads(nthreads);
     int rc = 0;
 
@@ -674,12 +682,13 @@ inline int restore_expert(
     const uint8_t* const b2secs[3], const uint8_t* const plsecs[3],
     const uint32_t Ns[3], const uint32_t Ks[3],
     uint8_t* const codes[3], uint8_t* const scales[3],
-    int nthreads = 0, bool check_pair = true, const Codebook* cb = nullptr) {
+    int nthreads = 0, bool check_pair = true, const Codebook* cb = nullptr,
+    const Tables* prebuilt_tab = nullptr) {
     for (int m = 0; m < 3; ++m) {
         const int rc = restore_matrix(
             b2secs[m], plsecs[m], Ns[m], Ks[m],
             codes[m], scales ? scales[m] : nullptr,
-            nthreads, check_pair, cb);
+            nthreads, check_pair, cb, prebuilt_tab);
         if (rc != 0) return rc;
     }
     return 0;

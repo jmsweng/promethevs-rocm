@@ -379,6 +379,7 @@ bool DeepSeekV41Model::attach_plane_store(const std::string& pl_pack_path,
         }
     }
 
+    ps->tables = std::make_unique<hv41pl::Tables>(ps->cb);
     plane_store_ = std::move(ps);
     return true;
 }
@@ -953,7 +954,8 @@ bool DeepSeekV41Model::restore_fp4_from_plane(int layer, int expert,
     uint8_t* codes[3] = {c1.data(), c2.data(), c3.data()};
     uint8_t* scales[3] = {s1.data(), s2.data(), s3.data()};
 
-    return hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 0, false, &plane_store_->cb) == 0;
+    return hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 0, false,
+                                  &plane_store_->cb, plane_store_->tables.get()) == 0;
 }
 
 void DeepSeekV41Model::run_engram(int engram_idx, const ForwardState& state,

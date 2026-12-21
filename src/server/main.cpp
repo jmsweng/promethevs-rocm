@@ -54,6 +54,7 @@ struct ServerArgs {
     float scf_tie = 0.50f;
     int scf_hist_k = 2;
     float expert_skip = 0.12f;
+    bool prompt_exact = false;
     bool force_cpu = false;
     bool synthetic_smoke = false;
 };
@@ -129,6 +130,7 @@ void print_usage(const char* prog) {
         "  --scf-tie <F>           SCF near-tie threshold (default: 0.50)\n"
         "  --scf-hist-k <N>        SCF history K (default: 2)\n"
         "  --expert-skip <F>       Expert skip threshold (default: 0.12)\n"
+        "  --prompt-exact          Run prefill with exact FP4 experts (slower; default: b2)\n"
         "  --cpu                   Force CpuRefBackend even if HIP is available\n"
         "  --synthetic-smoke       Boot with deterministic tiny synthetic weights\n"
         "  --help                  Show this help message\n",
@@ -174,6 +176,10 @@ bool parse_args(int argc, char** argv, ServerArgs& args, bool& show_help) {
             args.scf_hist_k = std::atoi(argv[++i]);
         } else if (a == "--expert-skip" && i + 1 < argc) {
             args.expert_skip = std::strtof(argv[++i], nullptr);
+        } else if (a == "--prompt-exact") {
+            args.prompt_exact = true;
+        } else if (a == "--no-prompt-exact") {
+            args.prompt_exact = false;
         } else if (a == "--cpu") {
             args.force_cpu = true;
         } else if (a == "--synthetic-smoke") {
@@ -458,6 +464,7 @@ int main(int argc, char** argv) {
     // 6. Initialize scheduler & state store
     promethevs::runtime::SchedulerConfig sched_cfg;
     sched_cfg.num_lanes = args.lanes;
+    sched_cfg.prompt_exact = args.prompt_exact;
     sched_cfg.expert_skip = args.expert_skip;
     sched_cfg.max_seq_len = cfg.max_seq_len;
     sched_cfg.scf.margin_threshold = args.scf_margin;
