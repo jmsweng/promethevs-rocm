@@ -109,10 +109,10 @@ __global__ void fp4_act_quant_inplace_kernel(float* __restrict__ x, int M, int K
 //    reduction at the very end (160x fewer shuffles than K-block-wise reduction!).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float fp8_dot4_u32(uint32_t a4, uint32_t w4, float p) {
-    const float2 a_lo = e4m3x2_decode_dev(a4, 0);
-    const float2 w_lo = e4m3x2_decode_dev(w4, 0);
-    const float2 a_hi = e4m3x2_decode_dev(a4, 1);
-    const float2 w_hi = e4m3x2_decode_dev(w4, 1);
+    const float2 a_lo = e4m3x2_decode_dev<0>(a4);
+    const float2 w_lo = e4m3x2_decode_dev<0>(w4);
+    const float2 a_hi = e4m3x2_decode_dev<1>(a4);
+    const float2 w_hi = e4m3x2_decode_dev<1>(w4);
     p = fmaf(a_lo.x, w_lo.x, p);
     p = fmaf(a_lo.y, w_lo.y, p);
     p = fmaf(a_hi.x, w_hi.x, p);
