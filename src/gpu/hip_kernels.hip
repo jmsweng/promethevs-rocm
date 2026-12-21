@@ -543,52 +543,52 @@ __device__ __forceinline__ float fp4_row_dot_k(const float* __restrict__ xm,
     for (int kb = tid; kb < kb_cnt; kb += 32) {
         const uint4 c = wc16[kb];
         const float4* x4 = xm4 + static_cast<std::size_t>(kb) * 8;
-        float p = 0.0f;
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
         {
             const float4 a0 = x4[0], a4 = x4[4];
-            p = fmaf(e2m1_decode_dev(c.x & 0xFu), a0.x, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 4) & 0xFu), a0.y, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 8) & 0xFu), a0.z, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 12) & 0xFu), a0.w, p);
-            p = fmaf(e2m1_decode_dev(c.z & 0xFu), a4.x, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 4) & 0xFu), a4.y, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 8) & 0xFu), a4.z, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 12) & 0xFu), a4.w, p);
+            p0 = fmaf(e2m1_decode_dev(c.x & 0xFu), a0.x, p0);
+            p0 = fmaf(e2m1_decode_dev((c.x >> 4) & 0xFu), a0.y, p0);
+            p0 = fmaf(e2m1_decode_dev((c.x >> 8) & 0xFu), a0.z, p0);
+            p0 = fmaf(e2m1_decode_dev((c.x >> 12) & 0xFu), a0.w, p0);
+            p0 = fmaf(e2m1_decode_dev(c.z & 0xFu), a4.x, p0);
+            p0 = fmaf(e2m1_decode_dev((c.z >> 4) & 0xFu), a4.y, p0);
+            p0 = fmaf(e2m1_decode_dev((c.z >> 8) & 0xFu), a4.z, p0);
+            p0 = fmaf(e2m1_decode_dev((c.z >> 12) & 0xFu), a4.w, p0);
         }
         {
             const float4 a1 = x4[1], a5 = x4[5];
-            p = fmaf(e2m1_decode_dev((c.x >> 16) & 0xFu), a1.x, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 20) & 0xFu), a1.y, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 24) & 0xFu), a1.z, p);
-            p = fmaf(e2m1_decode_dev((c.x >> 28) & 0xFu), a1.w, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 16) & 0xFu), a5.x, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 20) & 0xFu), a5.y, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 24) & 0xFu), a5.z, p);
-            p = fmaf(e2m1_decode_dev((c.z >> 28) & 0xFu), a5.w, p);
+            p1 = fmaf(e2m1_decode_dev((c.x >> 16) & 0xFu), a1.x, p1);
+            p1 = fmaf(e2m1_decode_dev((c.x >> 20) & 0xFu), a1.y, p1);
+            p1 = fmaf(e2m1_decode_dev((c.x >> 24) & 0xFu), a1.z, p1);
+            p1 = fmaf(e2m1_decode_dev((c.x >> 28) & 0xFu), a1.w, p1);
+            p1 = fmaf(e2m1_decode_dev((c.z >> 16) & 0xFu), a5.x, p1);
+            p1 = fmaf(e2m1_decode_dev((c.z >> 20) & 0xFu), a5.y, p1);
+            p1 = fmaf(e2m1_decode_dev((c.z >> 24) & 0xFu), a5.z, p1);
+            p1 = fmaf(e2m1_decode_dev((c.z >> 28) & 0xFu), a5.w, p1);
         }
         {
             const float4 a2 = x4[2], a6 = x4[6];
-            p = fmaf(e2m1_decode_dev(c.y & 0xFu), a2.x, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 4) & 0xFu), a2.y, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 8) & 0xFu), a2.z, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 12) & 0xFu), a2.w, p);
-            p = fmaf(e2m1_decode_dev(c.w & 0xFu), a6.x, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 4) & 0xFu), a6.y, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 8) & 0xFu), a6.z, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 12) & 0xFu), a6.w, p);
+            p2 = fmaf(e2m1_decode_dev(c.y & 0xFu), a2.x, p2);
+            p2 = fmaf(e2m1_decode_dev((c.y >> 4) & 0xFu), a2.y, p2);
+            p2 = fmaf(e2m1_decode_dev((c.y >> 8) & 0xFu), a2.z, p2);
+            p2 = fmaf(e2m1_decode_dev((c.y >> 12) & 0xFu), a2.w, p2);
+            p2 = fmaf(e2m1_decode_dev(c.w & 0xFu), a6.x, p2);
+            p2 = fmaf(e2m1_decode_dev((c.w >> 4) & 0xFu), a6.y, p2);
+            p2 = fmaf(e2m1_decode_dev((c.w >> 8) & 0xFu), a6.z, p2);
+            p2 = fmaf(e2m1_decode_dev((c.w >> 12) & 0xFu), a6.w, p2);
         }
         {
             const float4 a3 = x4[3], a7 = x4[7];
-            p = fmaf(e2m1_decode_dev((c.y >> 16) & 0xFu), a3.x, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 20) & 0xFu), a3.y, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 24) & 0xFu), a3.z, p);
-            p = fmaf(e2m1_decode_dev((c.y >> 28) & 0xFu), a3.w, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 16) & 0xFu), a7.x, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 20) & 0xFu), a7.y, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 24) & 0xFu), a7.z, p);
-            p = fmaf(e2m1_decode_dev((c.w >> 28) & 0xFu), a7.w, p);
+            p3 = fmaf(e2m1_decode_dev((c.y >> 16) & 0xFu), a3.x, p3);
+            p3 = fmaf(e2m1_decode_dev((c.y >> 20) & 0xFu), a3.y, p3);
+            p3 = fmaf(e2m1_decode_dev((c.y >> 24) & 0xFu), a3.z, p3);
+            p3 = fmaf(e2m1_decode_dev((c.y >> 28) & 0xFu), a3.w, p3);
+            p3 = fmaf(e2m1_decode_dev((c.w >> 16) & 0xFu), a7.x, p3);
+            p3 = fmaf(e2m1_decode_dev((c.w >> 20) & 0xFu), a7.y, p3);
+            p3 = fmaf(e2m1_decode_dev((c.w >> 24) & 0xFu), a7.z, p3);
+            p3 = fmaf(e2m1_decode_dev((c.w >> 28) & 0xFu), a7.w, p3);
         }
-        acc = fmaf(p, d_e8m0_lut[w_s_row[kb]], acc);
+        acc = fmaf((p0 + p1) + (p2 + p3), d_e8m0_lut[w_s_row[kb]], acc);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -675,57 +675,57 @@ __device__ __forceinline__ float b2_dot32_block(const float4* __restrict__ x4,
     //   bits 3..2: elem 16 + 2*b  (even, high half)
     //   bits 5..4: elem 2*b + 1   (odd, low half)
     //   bits 7..6: elem 17 + 2*b  (odd, high half)
-    float p = 0.0f;
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
     const uint32_t lo32 = static_cast<uint32_t>(c64);
     const uint32_t hi32 = static_cast<uint32_t>(c64 >> 32);
     // Low 16 elements (x4[0..3]) and high 16 elements (x4[4..7]):
     {
         const float4 a0 = x4[0], a4 = x4[4];
-        p = fmaf(g[lo32 & 3u], a0.x, p);
-        p = fmaf(g[(lo32 >> 4) & 3u], a0.y, p);
-        p = fmaf(g[(lo32 >> 8) & 3u], a0.z, p);
-        p = fmaf(g[(lo32 >> 12) & 3u], a0.w, p);
-        p = fmaf(g[(lo32 >> 2) & 3u], a4.x, p);
-        p = fmaf(g[(lo32 >> 6) & 3u], a4.y, p);
-        p = fmaf(g[(lo32 >> 10) & 3u], a4.z, p);
-        p = fmaf(g[(lo32 >> 14) & 3u], a4.w, p);
+        p0 = fmaf(g[lo32 & 3u], a0.x, p0);
+        p0 = fmaf(g[(lo32 >> 4) & 3u], a0.y, p0);
+        p0 = fmaf(g[(lo32 >> 8) & 3u], a0.z, p0);
+        p0 = fmaf(g[(lo32 >> 12) & 3u], a0.w, p0);
+        p0 = fmaf(g[(lo32 >> 2) & 3u], a4.x, p0);
+        p0 = fmaf(g[(lo32 >> 6) & 3u], a4.y, p0);
+        p0 = fmaf(g[(lo32 >> 10) & 3u], a4.z, p0);
+        p0 = fmaf(g[(lo32 >> 14) & 3u], a4.w, p0);
     }
     {
         const float4 a1 = x4[1], a5 = x4[5];
         const uint32_t s = lo32 >> 16;
-        p = fmaf(g[s & 3u], a1.x, p);
-        p = fmaf(g[(s >> 4) & 3u], a1.y, p);
-        p = fmaf(g[(s >> 8) & 3u], a1.z, p);
-        p = fmaf(g[(s >> 12) & 3u], a1.w, p);
-        p = fmaf(g[(s >> 2) & 3u], a5.x, p);
-        p = fmaf(g[(s >> 6) & 3u], a5.y, p);
-        p = fmaf(g[(s >> 10) & 3u], a5.z, p);
-        p = fmaf(g[(s >> 14) & 3u], a5.w, p);
+        p1 = fmaf(g[s & 3u], a1.x, p1);
+        p1 = fmaf(g[(s >> 4) & 3u], a1.y, p1);
+        p1 = fmaf(g[(s >> 8) & 3u], a1.z, p1);
+        p1 = fmaf(g[(s >> 12) & 3u], a1.w, p1);
+        p1 = fmaf(g[(s >> 2) & 3u], a5.x, p1);
+        p1 = fmaf(g[(s >> 6) & 3u], a5.y, p1);
+        p1 = fmaf(g[(s >> 10) & 3u], a5.z, p1);
+        p1 = fmaf(g[(s >> 14) & 3u], a5.w, p1);
     }
     {
         const float4 a2 = x4[2], a6 = x4[6];
-        p = fmaf(g[hi32 & 3u], a2.x, p);
-        p = fmaf(g[(hi32 >> 4) & 3u], a2.y, p);
-        p = fmaf(g[(hi32 >> 8) & 3u], a2.z, p);
-        p = fmaf(g[(hi32 >> 12) & 3u], a2.w, p);
-        p = fmaf(g[(hi32 >> 2) & 3u], a6.x, p);
-        p = fmaf(g[(hi32 >> 6) & 3u], a6.y, p);
-        p = fmaf(g[(hi32 >> 10) & 3u], a6.z, p);
-        p = fmaf(g[(hi32 >> 14) & 3u], a6.w, p);
+        p2 = fmaf(g[hi32 & 3u], a2.x, p2);
+        p2 = fmaf(g[(hi32 >> 4) & 3u], a2.y, p2);
+        p2 = fmaf(g[(hi32 >> 8) & 3u], a2.z, p2);
+        p2 = fmaf(g[(hi32 >> 12) & 3u], a2.w, p2);
+        p2 = fmaf(g[(hi32 >> 2) & 3u], a6.x, p2);
+        p2 = fmaf(g[(hi32 >> 6) & 3u], a6.y, p2);
+        p2 = fmaf(g[(hi32 >> 10) & 3u], a6.z, p2);
+        p2 = fmaf(g[(hi32 >> 14) & 3u], a6.w, p2);
     }
     {
         const float4 a3 = x4[3], a7 = x4[7];
         const uint32_t s = hi32 >> 16;
-        p = fmaf(g[s & 3u], a3.x, p);
-        p = fmaf(g[(s >> 4) & 3u], a3.y, p);
-        p = fmaf(g[(s >> 8) & 3u], a3.z, p);
-        p = fmaf(g[(s >> 12) & 3u], a3.w, p);
-        p = fmaf(g[(s >> 2) & 3u], a7.x, p);
-        p = fmaf(g[(s >> 6) & 3u], a7.y, p);
-        p = fmaf(g[(s >> 10) & 3u], a7.z, p);
-        p = fmaf(g[(s >> 14) & 3u], a7.w, p);
+        p3 = fmaf(g[s & 3u], a3.x, p3);
+        p3 = fmaf(g[(s >> 4) & 3u], a3.y, p3);
+        p3 = fmaf(g[(s >> 8) & 3u], a3.z, p3);
+        p3 = fmaf(g[(s >> 12) & 3u], a3.w, p3);
+        p3 = fmaf(g[(s >> 2) & 3u], a7.x, p3);
+        p3 = fmaf(g[(s >> 6) & 3u], a7.y, p3);
+        p3 = fmaf(g[(s >> 10) & 3u], a7.z, p3);
+        p3 = fmaf(g[(s >> 14) & 3u], a7.w, p3);
     }
-    return p;
+    return (p0 + p1) + (p2 + p3);
 }
 
 __device__ __forceinline__ float b2_row_dot_k(const float* __restrict__ xm,
