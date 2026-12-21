@@ -2245,15 +2245,15 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
             apply_rope_interleaved_tail(attn_out.data(), rope_cos_.data() + draft_rope_off,
                                         rope_sin_.data() + draft_rope_off, B_blk, H, RD, HD, true);
 
-            if (!mj.wo_a.q.empty() && !mj.wo_b.q.empty()) {
+            if (!mj.wo_a.w_q.empty() && !mj.wo_b.w_q.empty()) {
                 const int G = std::max(1, cfg_.o_groups);
+                const int in_g = (cfg_.n_heads / G) * cfg_.head_dim;
                 const int out_g = mj.wo_a.N / G;
-                const int in_g = mj.wo_a.K;
                 backend_->attn_out_proj_fp8(
-                    attn_out.data(), B_blk, G, out_g, in_g,
-                    mj.wo_a.q.data(), mj.wo_a.s.data(),
-                    mj.wo_b.q.data(), mj.wo_b.s.data(),
-                    mj.wo_b.N, sub_out.data(), stream);
+                    attn_out.data(), B_blk, G, out_g, in_g, D,
+                    mj.wo_a.w_q.data(), mj.wo_a.w_s.data(),
+                    mj.wo_b.w_q.data(), mj.wo_b.w_s.data(),
+                    sub_out.data(), stream);
             } else {
                 std::vector<float> o_lora(static_cast<std::size_t>(B_blk) * static_cast<std::size_t>(mj.wo_a.N));
                 run_grouped_wo_a(mj.wo_a, attn_out.data(), B_blk, o_lora.data(), stream);
@@ -2280,33 +2280,31 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
 
             std::fill(sub_out.begin(), sub_out.end(), 0.0f);
             if (has_mtp_b2_ && cache_ != nullptr && b2_w1_bytes_ > 0) {
-                const int mtp_layer_key = 1000 + j;
-                struct MtpAssign { int tok; float rw; };
+                const uint16_t mtp_layer_key = static_cast<uint16_t>(1000 + j);
+                struct MtpAssign { int tok; float rw; int rank; };
                 std::map<int, std::vector<MtpAssign>> groups;
-                std::vector<storage::ExpertKey> keys;
+                std::vector<uint16_t> prefetch_eids;
                 for (int b = 0; b < B_blk; ++b) {
                     for (int k = 0; k < K_act; ++k) {
                         const int eid = ridx[static_cast<std::size_t>(b) * K_act + k];
                         auto& gvec = groups[eid];
                         if (gvec.empty()) {
-                            keys.push_back(storage::ExpertKey{
-                                static_cast<uint16_t>(mtp_layer_key),
-                                static_cast<uint16_t>(eid)});
+                            prefetch_eids.push_back(static_cast<uint16_t>(eid));
                         }
-                        gvec.push_back(MtpAssign{b, rw[static_cast<std::size_t>(b) * K_act + k]});
+                        gvec.push_back(MtpAssign{b, rw[static_cast<std::size_t>(b) * K_act + k], k});
                     }
                 }
                 std::future<void> prefetch_fut = std::async(std::launch::async, [&]() {
-                    cache_->prefetch_batch(keys);
+                    cache_->prefetch_batch(mtp_layer_key, prefetch_eids);
                 });
 
                 std::vector<float> so(static_cast<std::size_t>(B_blk) * D);
-                if (!mj.shared_w1.q.empty() && !mj.shared_w2.q.empty() && !mj.shared_w3.q.empty()) {
+                if (!mj.shared_w1.w_q.empty() && !mj.shared_w2.w_q.empty() && !mj.shared_w3.w_q.empty()) {
                     backend_->shared_expert_fp8_swiglu(
                         norm_buf.data(), B_blk, D, FF,
-                        mj.shared_w1.q.data(), mj.shared_w1.s.data(),
-                        mj.shared_w3.q.data(), mj.shared_w3.s.data(),
-                        mj.shared_w2.q.data(), mj.shared_w2.s.data(),
+                        mj.shared_w1.w_q.data(), mj.shared_w1.w_s.data(),
+                        mj.shared_w2.w_q.data(), mj.shared_w2.w_s.data(),
+                        mj.shared_w3.w_q.data(), mj.shared_w3.w_s.data(),
                         cfg_.swiglu_limit, so.data(), stream);
                 } else {
                     std::vector<float> sg(static_cast<std::size_t>(B_blk) * FF);
@@ -2320,43 +2318,66 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
 
                 prefetch_fut.get();
 
-                std::vector<storage::ExpertHandle> handles;
-                handles.reserve(groups.size());
-                std::vector<std::vector<int>> job_toks;
-                std::vector<std::vector<float>> job_rws;
-                job_toks.reserve(groups.size());
-                job_rws.reserve(groups.size());
-                std::vector<gpu::B2ExpertJob> jobs;
-                jobs.reserve(groups.size());
+                struct HeldMtpTask {
+                    const storage::ExpertEntry* entry = nullptr;
+                    std::vector<float> x;
+                    std::vector<float> rw;
+                    std::vector<int> toks;
+                };
+                std::vector<HeldMtpTask> held;
+                held.reserve(groups.size());
+                std::vector<gpu::ComputeBackend::B2ExpertTask> tasks;
+                tasks.reserve(groups.size());
 
                 for (const auto& kv : groups) {
-                    auto h_exp = cache_->acquire(storage::ExpertKey{
-                        static_cast<uint16_t>(mtp_layer_key),
-                        static_cast<uint16_t>(kv.first)});
-                    if (!h_exp.valid()) continue;
-                    const uint8_t* rec = h_exp.data();
-                    job_toks.emplace_back();
-                    job_rws.emplace_back();
-                    for (const auto& a : kv.second) {
-                        job_toks.back().push_back(a.tok);
-                        job_rws.back().push_back(a.rw);
+                    const int eid = kv.first;
+                    const auto& grp = kv.second;
+                    const int M_e = static_cast<int>(grp.size());
+                    int min_rank = K_act;
+                    for (int i = 0; i < M_e; ++i) {
+                        if (grp[static_cast<std::size_t>(i)].rank < min_rank) {
+                            min_rank = grp[static_cast<std::size_t>(i)].rank;
+                        }
                     }
-                    gpu::B2ExpertJob job;
-                    job.b2_w1 = rec;
-                    job.b2_w2 = rec + b2_w1_bytes_;
-                    job.b2_w3 = rec + b2_w1_bytes_ + b2_w2_bytes_;
-                    job.tok_ids = job_toks.back().data();
-                    job.route_w = job_rws.back().data();
-                    job.M_e = static_cast<int>(kv.second.size());
-                    jobs.push_back(job);
-                    handles.push_back(std::move(h_exp));
+                    auto acq = cache_->acquire(mtp_layer_key, static_cast<uint16_t>(eid),
+                                               min_rank, /*allow_substitute=*/false);
+                    if (acq.entry && acq.entry->data && acq.entry->is_b2) {
+                        HeldMtpTask ht;
+                        ht.entry = acq.entry;
+                        ht.x.resize(static_cast<std::size_t>(M_e) * D);
+                        ht.rw.resize(static_cast<std::size_t>(M_e));
+                        ht.toks.resize(static_cast<std::size_t>(M_e));
+                        for (int i = 0; i < M_e; ++i) {
+                            std::memcpy(ht.x.data() + static_cast<std::size_t>(i) * D,
+                                        norm_buf.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D,
+                                        static_cast<std::size_t>(D) * sizeof(float));
+                            ht.rw[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].rw;
+                            ht.toks[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].tok;
+                        }
+                        held.push_back(std::move(ht));
+                    } else if (acq.entry) {
+                        cache_->release(acq.entry);
+                    }
                 }
-
-                if (!jobs.empty()) {
-                    backend_->expert_b2_swiglu_batch(
-                        norm_buf.data(), B_blk, D, FF,
-                        jobs.data(), static_cast<int>(jobs.size()),
-                        cfg_.swiglu_limit, sub_out.data(), stream);
+                for (const auto& ht : held) {
+                    const uint8_t* base = ht.entry->data;
+                    gpu::ComputeBackend::B2ExpertTask tk;
+                    tk.b2_w1 = base;
+                    tk.b2_w2 = base + b2_w1_bytes_;
+                    tk.b2_w3 = base + b2_w1_bytes_ + b2_w2_bytes_;
+                    tk.x = ht.x.data();
+                    tk.route_w = ht.rw.data();
+                    tk.tok_ids = ht.toks.data();
+                    tk.M_e = static_cast<int>(ht.toks.size());
+                    tasks.push_back(tk);
+                }
+                if (!tasks.empty()) {
+                    backend_->expert_b2_swiglu_batch(tasks.data(), static_cast<int>(tasks.size()),
+                                                     B_blk, D, FF, cfg_.swiglu_limit,
+                                                     sub_out.data(), stream);
+                }
+                for (const auto& ht : held) {
+                    cache_->release(ht.entry);
                 }
                 for (std::size_t i = 0; i < sub_out.size(); ++i) sub_out[i] += so[i];
             } else {
@@ -2401,12 +2422,12 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
                 }
                 {
                     std::vector<float> so(static_cast<std::size_t>(B_blk) * D);
-                    if (!mj.shared_w1.q.empty() && !mj.shared_w2.q.empty() && !mj.shared_w3.q.empty()) {
+                    if (!mj.shared_w1.w_q.empty() && !mj.shared_w2.w_q.empty() && !mj.shared_w3.w_q.empty()) {
                         backend_->shared_expert_fp8_swiglu(
                             norm_buf.data(), B_blk, D, FF,
-                            mj.shared_w1.q.data(), mj.shared_w1.s.data(),
-                            mj.shared_w3.q.data(), mj.shared_w3.s.data(),
-                            mj.shared_w2.q.data(), mj.shared_w2.s.data(),
+                            mj.shared_w1.w_q.data(), mj.shared_w1.w_s.data(),
+                            mj.shared_w2.w_q.data(), mj.shared_w2.w_s.data(),
+                            mj.shared_w3.w_q.data(), mj.shared_w3.w_s.data(),
                             cfg_.swiglu_limit, so.data(), stream);
                     } else {
                         std::vector<float> sg(static_cast<std::size_t>(B_blk) * FF);
