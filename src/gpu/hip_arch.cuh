@@ -127,11 +127,14 @@ __device__ __forceinline__ uint8_t pow2_ceil_ue8m0_dev(float amax, float inv_max
 }
 
 __device__ __forceinline__ float e2m1_decode_dev(uint8_t nib) {
-    static constexpr float kE2M1[16] = {
-        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
-        -0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f
-    };
-    return kE2M1[nib & 0xFu];
+    // Pure ALU E2M1 half-unit decode (zero local/scratch memory traffic on RDNA4):
+    // 0->0, 1->1, 2->2, 3->3, 4->4, 5->6, 6->8, 7->12; bit 3 is sign.
+    const uint32_t mag_nib = static_cast<uint32_t>(nib & 0x7u);
+    const uint32_t e = mag_nib >> 1;
+    const uint32_t m = mag_nib & 1u;
+    const uint32_t val = (e == 0u) ? m : ((2u + m) << (e - 1u));
+    const float f = static_cast<float>(val);
+    return (nib & 0x8u) ? -f : f;
 }
 
 __device__ __forceinline__ float ties_to_even_e2m1_round_dev(float y) {
