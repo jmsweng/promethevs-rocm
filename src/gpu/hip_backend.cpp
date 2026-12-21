@@ -175,11 +175,10 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     hip_kernels::upload_b2_gv_lut(&hv41b2::g_subsets.gv[0][0], sizeof(hv41b2::g_subsets.gv));
     hip_kernels::upload_fp_luts(hv41rq::E4M3_TABLE.data(), hv41rq::E8M0_TABLE.data());
 
-    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 1.5 GiB headroom
-    // for ROCm runtime, desktop, and the 8-slot b2 streaming ring).
-    // Give b2 the full remaining budget (reclaiming ~2.5 GiB of unused headroom/dense reserve).
+    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 3.0 GiB headroom
+    // for long-prompt prefill scratch buffers, ROCm runtime, desktop, and the 8-slot b2 streaming ring).
     const std::size_t free_b = free_vram_bytes();
-    const std::size_t headroom = std::size_t(1536) * 1024 * 1024;
+    const std::size_t headroom = std::size_t(3072) * 1024 * 1024;
     if (free_b > headroom + std::size_t(2) * 1024 * 1024 * 1024) {
         const std::size_t usable = free_b - headroom;
         dense_budget_bytes_ = std::min<std::size_t>(std::size_t(10752) * 1024 * 1024, usable / 2);

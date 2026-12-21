@@ -258,6 +258,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         scf_margin = float(body.get("scf_margin") if body.get("scf_margin") is not None else -1.0)
 
         prompt = encode_messages(messages, tools=tools, thinking=True)
+        print(f"[proxy.py] POST /v1/chat/completions stream={stream} max_tokens={max_tokens} prompt_chars={len(prompt)}", flush=True)
         eng_payload = {
             "prompt": prompt,
             "n_predict": max_tokens,
