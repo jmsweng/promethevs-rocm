@@ -80,6 +80,7 @@ public:
                         float cheap_margin);
 
     CorrResult wait_pending();
+    bool poll_done(CorrResult& out);
     bool has_pending() const;
 
     const LaneContext& scfx() const { return scfx_; }

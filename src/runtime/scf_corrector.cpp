@@ -218,6 +218,17 @@ CorrResult ScfCorrector::wait_pending() {
     return r;
 }
 
+bool ScfCorrector::poll_done(CorrResult& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!job_active_ || !job_done_) {
+        return false;
+    }
+    out = pending_result_;
+    job_active_ = false;
+    job_done_ = false;
+    return true;
+}
+
 bool ScfCorrector::has_pending() const {
     std::lock_guard<std::mutex> lk(mu_);
     return job_active_ || job_done_;

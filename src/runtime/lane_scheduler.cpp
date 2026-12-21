@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
+#include <limits>
 #include <stdexcept>
 
 #include "model/deepseek_v41.hpp"
@@ -253,35 +255,145 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
         return (eos_id >= 0 && tok == eos_id) || (stats.generated_tokens >= max_tokens);
     };
 
-    while (stats.generated_tokens < max_tokens) {
+    const bool use_async_scf = (scf_cfg.parallel_corr && scf_cfg.margin_threshold > 0.0f && !record_audit);
+    struct PendingEmit {
+        int pos = 0;
+        int32_t tok = 0;
+    };
+    struct PendingUnsure {
+        int pos = 0;
+        int32_t tok = 0;
+        float margin = 0.0f;
+    };
+    std::deque<PendingEmit> pending_emit;
+    std::deque<PendingUnsure> unsure_queue;
+    bool hit_stop = false;
+
+    auto flush_pending_up_to = [&](int exclusive_pos) -> bool {
+        while (!pending_emit.empty() && pending_emit.front().pos < exclusive_pos) {
+            const int32_t tok = pending_emit.front().tok;
+            pending_emit.pop_front();
+            if (emit_token(tok)) {
+                hit_stop = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Poll or wait for in-flight async SCF check. Returns true if an Overturn occurred.
+    auto drain_corr = [&](bool blocking) -> bool {
+        if (!corrector_.has_pending()) return false;
+        CorrResult cr;
+        if (blocking) {
+            cr = corrector_.wait_pending();
+        } else if (!corrector_.poll_done(cr)) {
+            return false;
+        }
+        stats.timers.corr_s += cr.elapsed_s;
+        if (cr.outcome == CorrOutcome::Agreed) {
+            stats.timers.agreed++;
+        } else if (cr.outcome == CorrOutcome::NearTieKept) {
+            stats.timers.near_ties_kept++;
+        } else if (cr.outcome == CorrOutcome::Overturned) {
+            stats.timers.overturns++;
+            pending_emit.clear();
+            unsure_queue.clear();
+            leader().commit_range(corrector_.scfx(), 0, cr.pos + 1);
+            token_history_ = leader().tokens;
+            sync_lanes_from_leader();
+            if (emit_token(cr.exact_tok)) {
+                hit_stop = true;
+            } else {
+                eval_single_cheap(cr.exact_tok, cr.pos + 1);
+            }
+            return true;
+        }
+        // Agreed or NearTieKept: commit verified prefix and dispatch next queued unsure check.
+        if (unsure_queue.empty()) {
+            (void)flush_pending_up_to(std::numeric_limits<int>::max());
+        } else {
+            const PendingUnsure next = unsure_queue.front();
+            unsure_queue.pop_front();
+            if (!flush_pending_up_to(next.pos)) {
+                corrector_.dispatch_async(leader(), next.pos, next.tok, next.margin);
+            } else {
+                pending_emit.clear();
+                unsure_queue.clear();
+            }
+        }
+        return false;
+    };
+
+    while (!hit_stop && (stats.generated_tokens + static_cast<int>(pending_emit.size()) < max_tokens)) {
+        if (use_async_scf) {
+            if (drain_corr(/*blocking=*/false)) {
+                continue;
+            }
+            if (hit_stop) break;
+        }
+
         stats.timers.rounds++;
         const int pos = leader().state.seq_pos - 1;
 
         const MarginResult mr = compute_margin(leader().last_logits.data(), V, scf_cfg.margin_threshold);
         int32_t anchor_tok = mr.top1_id;
         if (mr.unsure) {
-            const CorrResult cr = corrector_.verify_position(leader(), pos, anchor_tok, mr.margin);
-            stats.timers.corr_s += cr.elapsed_s;
-            if (record_audit) {
-                stats.audit_log.push_back(cr);
+            if (use_async_scf && cfg_.num_lanes <= 1) {
+                if (!corrector_.has_pending()) {
+                    corrector_.dispatch_async(leader(), pos, anchor_tok, mr.margin);
+                } else {
+                    unsure_queue.push_back(PendingUnsure{pos, anchor_tok, mr.margin});
+                }
+                pending_emit.push_back(PendingEmit{pos, anchor_tok});
+            } else {
+                const CorrResult cr = corrector_.verify_position(leader(), pos, anchor_tok, mr.margin);
+                stats.timers.corr_s += cr.elapsed_s;
+                if (record_audit) {
+                    stats.audit_log.push_back(cr);
+                }
+                if (cr.outcome == CorrOutcome::Agreed) {
+                    stats.timers.agreed++;
+                } else if (cr.outcome == CorrOutcome::NearTieKept) {
+                    stats.timers.near_ties_kept++;
+                } else if (cr.outcome == CorrOutcome::Overturned) {
+                    stats.timers.overturns++;
+                    anchor_tok = cr.exact_tok;
+                    leader().commit_range(corrector_.scfx(), 0, pos + 1);
+                    sync_lanes_from_leader();
+                }
+                if (emit_token(anchor_tok)) {
+                    hit_stop = true;
+                    break;
+                }
             }
-            if (cr.outcome == CorrOutcome::Agreed) {
-                stats.timers.agreed++;
-            } else if (cr.outcome == CorrOutcome::NearTieKept) {
-                stats.timers.near_ties_kept++;
-            } else if (cr.outcome == CorrOutcome::Overturned) {
-                stats.timers.overturns++;
-                anchor_tok = cr.exact_tok;
-                leader().commit_range(corrector_.scfx(), 0, pos + 1);
-                sync_lanes_from_leader();
+        } else {
+            if (use_async_scf && (!pending_emit.empty() || corrector_.has_pending())) {
+                pending_emit.push_back(PendingEmit{pos, anchor_tok});
+            } else {
+                if (emit_token(anchor_tok)) {
+                    hit_stop = true;
+                    break;
+                }
             }
         }
 
-        if (emit_token(anchor_tok)) {
-            break;
+        const int remaining = max_tokens - (stats.generated_tokens + static_cast<int>(pending_emit.size()));
+        const bool want_eos = (eos_id >= 0 && anchor_tok == eos_id);
+        if (use_async_scf && (want_eos || remaining <= 0 || pending_emit.size() >= 16)) {
+            bool overturned = false;
+            while (!hit_stop && corrector_.has_pending()) {
+                if (drain_corr(/*blocking=*/true)) {
+                    overturned = true;
+                    break;
+                }
+            }
+            if (hit_stop) break;
+            if (overturned) continue;
+            if (stats.generated_tokens + static_cast<int>(pending_emit.size()) >= max_tokens) break;
+            if (want_eos && pending_emit.empty()) break;
         }
 
-        const int remaining = max_tokens - stats.generated_tokens;
         const int k_max = std::min({cfg_.draft_block_size, std::max(0, cfg_.num_lanes - 1), remaining});
         if (k_max == 0) {
             stats.timers.plain_steps++;
@@ -415,6 +527,11 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
                     batch_mh.begin() + static_cast<std::ptrdiff_t>(mh_off + mh_stride));
             }
         }
+    }
+
+    // Ensure any background SCF job is cleanly completed before returning.
+    while (corrector_.has_pending()) {
+        (void)corrector_.wait_pending();
     }
 
     const auto t_dec1 = std::chrono::steady_clock::now();
