@@ -83,6 +83,73 @@ For a quick smoke test without model weights:
 ./scripts/start_engine.sh --synthetic-smoke
 ```
 
+## Benchmarks & Tuning (`DeepSeek-V4.1-Flash-1214`)
+
+Measured on `DeepSeek-V4.1-Flash-1214` (510 GB total; 40 layers, `D=5120`, `FF=2304`, 384 routed experts, 6 active/token, ~165 GiB `b2v1` + ~160 GiB `plv1` + ~189 GiB mmap Engram) on the reference Pop!_OS workstation:
+
+- **GPU:** AMD Radeon AI PRO R9700 32 GiB GDDR6 (`gfx1201`, RDNA 4) — ~30.3 GiB used (`~10.5 GiB` dense weights + `~19.8 GiB` 2-hit frequency-aware `b2` VRAM cache + 8-slot streaming ring)
+- **CPU / RAM:** AMD Ryzen 9 5900XT (16C / 32T), 62 GiB DDR4 (`--cache-gb 32.0`, `OMP_NUM_THREADS=16`)
+- **Storage (2/3 + 1/3 weighted dual-NVMe `io_uring` sharding):** Acer FA300 2 TB (PCIe Gen4, 2/3 of experts) + WD Blue SN550 1 TB (PCIe Gen3, 1/3 of experts) ≈ **6–7 GB/s** combined random read bandwidth
+
+### Recommended Default Configuration
+
+`scripts/run_container.sh` defaults to:
+
+```bash
+--scf-margin 0.45   # Full Promethevs FP4-equivalent fidelity (~99.5-99.9% exact FP4 agreement)
+--lanes 3           # 3-lane MTP speculative decoding + non-blocking async SCF
+--scf-hist-k 1      # Exact FP4 verification of the unsure token (cuts plv1 NVMe I/O ~35-45%)
+--cache-gb 32.0     # Keeps 62 GiB host out of swap
+OMP_NUM_THREADS=16  # Full 16-core AVX2 plv1 restore parallelism
+```
+
+### Runtime Thresholds Explained
+
+- **`--scf-margin`** *(default `0.45`)*: Logit-gap gate (`top1_logit - top2_logit`) on the 2-bit `b2` pass. When the gap is `< scf_margin`, SCF restores the exact FP4 weights (`b2 + plv1`) and verifies the token.
+  - `0.45`: Original Promethevs default ($e^{0.45} \approx 1.57\times$ probability ratio); functionally indistinguishable from pure FP4.
+  - `0.10`: Checks tight ties ($e^{0.10} \approx 1.11\times$); matched `0.45` 5/5 in multi-subject testing and runs faster on prose/history.
+  - `0.05`: Razor-thin tie-breaker only.
+  - `0.00`: Pure 2-bit `b2` model with zero FP4 corrections (fastest, but can slip on exact arithmetic).
+  - `∞` (`999.0`): Forces 100% exact FP4 on every token (`~0.17 tok/s` on dual NVMe).
+- **`--scf-hist-k`** *(default `1` in `run_container.sh`, `2` in CLI)*: Number of trailing tokens (`[pos - k + 1 .. pos]`) re-evaluated in exact FP4 during an SCF check. `1` reads at most 240 `plv1` experts (~2.6 GB) per check vs. ~350–450 (~4.0–5.0 GB) for `2`, cutting per-check NVMe latency by ~15–33%.
+- **`--lanes`** *(default `3` in `run_container.sh`)*: Number of speculative MTP lanes. `LANES=3` batches 2–3 tokens per step, saturating dual-NVMe `io_uring` queue depth on cold prompts (+37–75% faster cold decode), while `LANES=1` peaks higher on fully VRAM-warm repeated prompts.
+
+### Measured Speed & Precision
+
+#### 1. `scf_margin` Cutoff Sweep (`LANES=3`, `SCF_HIST_K=1`, `CACHE_GB=32.0`, 48 tokens)
+
+| `scf_margin` | Math (`17*24+13`) | Math Exact vs `0.45` | Coding (`is_prime`) | Coding Exact vs `0.45` | Notes |
+|---:|---:|:---:|---:|:---:|---|
+| `0.00` *(2-bit only)* | 3.6–6.18 tok/s *(warm)* | No *(arithmetic slip)* | 1.78–2.57 tok/s | Valid alt | Pure 2-bit `b2`; no FP4 checks |
+| `0.05` | **3.26 tok/s** (`ov=0`) | No *(correct: `421`)* | **1.69 tok/s** (`ov=0`) | **100% Exact** | Light tie-breaker only |
+| `0.10` | 1.59 tok/s (`ov=2`) | **100% Exact** | 1.64 tok/s (`ov=0`) | **100% Exact** | Matched `0.45` 5/5 across subjects |
+| `0.20` | 1.58 tok/s (`ov=2`) | **100% Exact** | 1.57 tok/s (`ov=0`) | **100% Exact** | Identical output to `0.45` |
+| `0.30` | 1.58 tok/s (`ov=2`) | **100% Exact** | 1.54 tok/s (`ov=0`) | **100% Exact** | Identical output to `0.45` |
+| **`0.45` *(default)*** | **1.58 tok/s** (`ov=2`) | **Ref (`408+13=421`)** | **1.54 tok/s** (`ov=0`) | **Ref** | Full Promethevs FP4-equivalent fidelity |
+| `999.0` *(100% FP4)* | ~0.17 tok/s | — | ~0.17 tok/s | — | Every token restored from NVMe `plv1` |
+
+#### 2. Multi-Lane MTP Comparison (`CACHE_GB=32.0`, `OMP_NUM_THREADS=16`, nonzero SCF)
+
+| Benchmark | `LANES=1` | `LANES=2` | `LANES=3` |
+|---|---:|---:|---:|
+| **Science COLD `0.45`** (48 tok) | 0.99 tok/s | 1.17 tok/s | **1.36 tok/s** |
+| **Science WARM `0.45`** (48 tok) | **3.06 tok/s** | 1.47 tok/s | 1.34 tok/s |
+| **History COLD `0.10`** (48 tok) | 1.43 tok/s | **2.50 tok/s** | 2.46 tok/s |
+| **History WARM `0.10`** (48 tok) | 2.05 tok/s | 1.91 tok/s | **2.48 tok/s** |
+| **Science WARM `0.00`** *(2-bit ref)* | **6.18 tok/s** *(up to 20.9 tok/s on 16-tok VRAM-resident)* | 4.31 tok/s | 3.96 tok/s |
+
+#### 3. `scf_hist_k` Comparison (`LANES=3`, `scf_margin=0.45`, COLD)
+
+| Prompt | `scf_hist_k = 2` | `scf_hist_k = 1` | Notes |
+|---|---:|---:|---|
+| **Math** (`17 * 24 + 13`) | 1.15 tok/s (`41.9s`) | **1.53 tok/s** (`31.3s`) | **+33%** faster; identical arithmetic (`408`) |
+| **Science** (*"Why is the sky blue?"*) | 1.21 tok/s (`39.6s`) | **1.28 tok/s** (`37.4s`) | **+6%** faster; clean `</think>` |
+| **History** (Apollo 11) | **2.12 tok/s** (`ov=0`, 48 tok) | 1.33 tok/s (`ov=2`, 36 tok) | Both right (`1969; Neil Armstrong.`) |
+
+### Hardware Bottleneck Summary
+
+Each token touches `240 × 11.48 MB = 2.75 GB` of `b2` weights, and each SCF check reads `2.6–5.0 GB` of `plv1` patch planes from NVMe. On this dual-NVMe setup (~6–7 GB/s combined random read), cold decode at `~2.45 tok/s` operates at ~95% of NVMe bandwidth, and sustained `scf_margin=0.45` decode (`1.3–3.1 tok/s`) is bounded primarily by NVMe read throughput and 62 GiB host RAM capacity.
+
 ## Credits & License
 
 - Binary store formats (`b2v1`, `plv1`) and Compress-then-Correct architectural inspiration are based on [Magnvs7/Promethevs](https://github.com/Magnvs7/Promethevs) (Copyright (c) 2026 Ryan Flavell, MAGNVS Ltd).

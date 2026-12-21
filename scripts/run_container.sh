@@ -3,6 +3,7 @@
 # inside the ROCm 7.15 runtime image.
 set -euo pipefail
 export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export OMP_NUM_THREADS="${PROMETHEVS_OMP_THREADS:-16}"
 
 MODEL_DIR="${PROMETHEVS_MODEL_DIR:-/models/DeepSeek-V4.1-Flash-1214}"
 STORES_DIR="${PROMETHEVS_STORES_DIR:-/models/DeepSeek-V4.1-Flash-1214-stores}"
@@ -23,8 +24,9 @@ MODEL_ID="${PROMETHEVS_MODEL_ID:-deepseek-v4.1-flash}"
 # showed 8.6 GiB swap in use alongside dense weights + OS + Open WebUI).
 CACHE_GB="${PROMETHEVS_CACHE_GB:-32.0}"
 MAX_SEQ_LEN="${PROMETHEVS_MAX_SEQ_LEN:-4096}"
-LANES="${PROMETHEVS_LANES:-1}"
-SCF_HIST_K="${PROMETHEVS_SCF_HIST_K:-2}"
+LANES="${PROMETHEVS_LANES:-3}"
+SCF_MARGIN="${PROMETHEVS_SCF_MARGIN:-0.45}"
+SCF_HIST_K="${PROMETHEVS_SCF_HIST_K:-1}"
 STATE_DIR="${PROMETHEVS_STATE_DIR:-/models/DeepSeek-V4.1-Flash-1214-stores/states}"
 
 mkdir -p "${STATE_DIR}"
@@ -45,6 +47,7 @@ echo "[promethevs] Loading ${MODEL_ID} from ${MODEL_DIR} (stores=${STORES_DIR}, 
     --cache-gb "${CACHE_GB}" \
     --max-seq-len "${MAX_SEQ_LEN}" \
     --lanes "${LANES}" \
+    --scf-margin "${SCF_MARGIN}" \
     --scf-hist-k "${SCF_HIST_K}" \
     --state-dir "${STATE_DIR}" \
     --port "${ENGINE_PORT}" &
