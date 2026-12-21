@@ -863,6 +863,175 @@ __global__ void down_proj_b2_accum_kernel(const float* __restrict__ hidden, int 
     }
 }
 
+// Multi-M b2 weight reuse kernels (M > 1): load b2 codes/ranks/scales ONCE per K-block
+// and reuse across up to 8 tokens in registers (ideal for speculative verification & MTP!).
+__global__ void gate_up_swiglu_b2_multi_kernel(const float* __restrict__ x, int M, int D, int FF,
+                                               const uint8_t* __restrict__ b2_w1,
+                                               const uint8_t* __restrict__ b2_w3,
+                                               float swiglu_limit,
+                                               float* __restrict__ hidden) {
+    const int r = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rt = blockIdx.x;
+    const int f = rt * 8 + r;
+    const int m0 = blockIdx.y * 8;
+    const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
+    if (m_cnt <= 0 || f >= FF) return;
+
+    const std::size_t ncb = static_cast<std::size_t>(D) >> 5;
+    const std::size_t nt = (static_cast<std::size_t>(FF) >> 3) * ncb;
+    const uint8_t* meta1 = b2_w1 + nt * 64;
+    const uint8_t* meta3 = b2_w3 + nt * 64;
+
+    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (std::size_t cb = static_cast<std::size_t>(lane); cb < ncb; cb += 32) {
+        const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
+
+        const uint64_t c1 = *reinterpret_cast<const uint64_t*>(b2_w1 + t * 64 + r * 8);
+        const uint8_t* m1 = meta1 + t * 19;
+        const uint32_t rk1 = extract_b2_rank(m1, r);
+        const float g1[4] = {
+            static_cast<float>(d_b2_gv[rk1][0]),
+            static_cast<float>(d_b2_gv[rk1][1]),
+            static_cast<float>(d_b2_gv[rk1][2]),
+            static_cast<float>(d_b2_gv[rk1][3]),
+        };
+        const float s1 = d_e8m0_lut[m1[11 + r]];
+
+        const uint64_t c3 = *reinterpret_cast<const uint64_t*>(b2_w3 + t * 64 + r * 8);
+        const uint8_t* m3 = meta3 + t * 19;
+        const uint32_t rk3 = extract_b2_rank(m3, r);
+        const float g3[4] = {
+            static_cast<float>(d_b2_gv[rk3][0]),
+            static_cast<float>(d_b2_gv[rk3][1]),
+            static_cast<float>(d_b2_gv[rk3][2]),
+            static_cast<float>(d_b2_gv[rk3][3]),
+        };
+        const float s3 = d_e8m0_lut[m3[11 + r]];
+
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            const float4* xb = reinterpret_cast<const float4*>(
+                x + static_cast<std::size_t>(m0 + mi) * D) + cb * 8;
+            acc1[mi] = fmaf(b2_dot32_block(xb, c1, g1), s1, acc1[mi]);
+            acc3[mi] = fmaf(b2_dot32_block(xb, c3, g3), s3, acc3[mi]);
+        }
+    }
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc1[mi] += __shfl_down(acc1[mi], offset, 32);
+            acc3[mi] += __shfl_down(acc3[mi], offset, 32);
+        }
+        if (lane == 0) {
+            float gf = acc1[mi] * 0.5f;
+            float uf = acc3[mi] * 0.5f;
+            if (swiglu_limit > 0.0f) {
+                gf = fminf(gf, swiglu_limit);
+                uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
+            }
+            const float sig = 1.0f / (1.0f + expf(-gf));
+            hidden[static_cast<std::size_t>(m0 + mi) * FF + f] = (gf * sig) * uf;
+        }
+    }
+}
+
+__global__ void down_proj_b2_multi_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                          const uint8_t* __restrict__ b2_w2,
+                                          const float* __restrict__ route_w,
+                                          float* __restrict__ out) {
+    const int r = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rt = blockIdx.x;
+    const int d = rt * 8 + r;
+    const int m0 = blockIdx.y * 8;
+    const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
+    if (m_cnt <= 0 || d >= D) return;
+
+    const std::size_t ncb = static_cast<std::size_t>(FF) >> 5;
+    const std::size_t nt = (static_cast<std::size_t>(D) >> 3) * ncb;
+    const uint8_t* meta2 = b2_w2 + nt * 64;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (std::size_t cb = static_cast<std::size_t>(lane); cb < ncb; cb += 32) {
+        const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
+        const uint64_t c2 = *reinterpret_cast<const uint64_t*>(b2_w2 + t * 64 + r * 8);
+        const uint8_t* m2 = meta2 + t * 19;
+        const uint32_t rk2 = extract_b2_rank(m2, r);
+        const float g2[4] = {
+            static_cast<float>(d_b2_gv[rk2][0]),
+            static_cast<float>(d_b2_gv[rk2][1]),
+            static_cast<float>(d_b2_gv[rk2][2]),
+            static_cast<float>(d_b2_gv[rk2][3]),
+        };
+        const float s2 = d_e8m0_lut[m2[11 + r]];
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            const float4* hb = reinterpret_cast<const float4*>(
+                hidden + static_cast<std::size_t>(m0 + mi) * FF) + cb * 8;
+            acc[mi] = fmaf(b2_dot32_block(hb, c2, g2), s2, acc[mi]);
+        }
+    }
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[mi] += __shfl_down(acc[mi], offset, 32);
+        }
+        if (lane == 0) {
+            const float rw = route_w ? route_w[m0 + mi] : 1.0f;
+            out[static_cast<std::size_t>(m0 + mi) * D + d] = (acc[mi] * 0.5f) * rw;
+        }
+    }
+}
+
+__global__ void down_proj_b2_accum_multi_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                                const uint8_t* __restrict__ b2_w2,
+                                                const float* __restrict__ route_w,
+                                                const int* __restrict__ tok_ids,
+                                                float* __restrict__ out_accum) {
+    const int r = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rt = blockIdx.x;
+    const int d = rt * 8 + r;
+    const int m0 = blockIdx.y * 8;
+    const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
+    if (m_cnt <= 0 || d >= D) return;
+
+    const std::size_t ncb = static_cast<std::size_t>(FF) >> 5;
+    const std::size_t nt = (static_cast<std::size_t>(D) >> 3) * ncb;
+    const uint8_t* meta2 = b2_w2 + nt * 64;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (std::size_t cb = static_cast<std::size_t>(lane); cb < ncb; cb += 32) {
+        const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
+        const uint64_t c2 = *reinterpret_cast<const uint64_t*>(b2_w2 + t * 64 + r * 8);
+        const uint8_t* m2 = meta2 + t * 19;
+        const uint32_t rk2 = extract_b2_rank(m2, r);
+        const float g2[4] = {
+            static_cast<float>(d_b2_gv[rk2][0]),
+            static_cast<float>(d_b2_gv[rk2][1]),
+            static_cast<float>(d_b2_gv[rk2][2]),
+            static_cast<float>(d_b2_gv[rk2][3]),
+        };
+        const float s2 = d_e8m0_lut[m2[11 + r]];
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            const float4* hb = reinterpret_cast<const float4*>(
+                hidden + static_cast<std::size_t>(m0 + mi) * FF) + cb * 8;
+            acc[mi] = fmaf(b2_dot32_block(hb, c2, g2), s2, acc[mi]);
+        }
+    }
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[mi] += __shfl_down(acc[mi], offset, 32);
+        }
+        if (lane == 0) {
+            const float rw = route_w ? route_w[m0 + mi] : 1.0f;
+            const int tok = tok_ids[m0 + mi];
+            out_accum[static_cast<std::size_t>(tok) * D + d] += (acc[mi] * 0.5f) * rw;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. sparse_attn: 64-wide blocks, BF16 cast on p, attn_sink added last.
 //    Coalesced dot products: all 64 threads cooperate across D for each KV row!
@@ -1328,24 +1497,42 @@ void launch_expert_b2_swiglu(const float* x, int M, int D, int FF,
                              const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                              const float* route_w, float swiglu_limit,
                              float* hidden_scratch, float* out, hipStream_t stream) {
-    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 7) / 8, M), dim3(256), 0, stream,
-                       x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
-    HIP_CHECK(hipGetLastError());
-    hipLaunchKernelGGL(down_proj_b2_kernel, dim3((D + 7) / 8, M), dim3(256), 0, stream,
-                       hidden_scratch, M, D, FF, b2_w2, route_w, out);
-    HIP_CHECK(hipGetLastError());
+    if (M == 1) {
+        hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 7) / 8, 1), dim3(256), 0, stream,
+                           x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(down_proj_b2_kernel, dim3((D + 7) / 8, 1), dim3(256), 0, stream,
+                           hidden_scratch, M, D, FF, b2_w2, route_w, out);
+        HIP_CHECK(hipGetLastError());
+    } else {
+        hipLaunchKernelGGL(gate_up_swiglu_b2_multi_kernel, dim3((FF + 7) / 8, (M + 7) / 8), dim3(256), 0, stream,
+                           x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(down_proj_b2_multi_kernel, dim3((D + 7) / 8, (M + 7) / 8), dim3(256), 0, stream,
+                           hidden_scratch, M, D, FF, b2_w2, route_w, out);
+        HIP_CHECK(hipGetLastError());
+    }
 }
 
 void launch_expert_b2_swiglu_accum(const float* x, int M, int D, int FF,
                                    const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                                    const float* route_w, const int* tok_ids, float swiglu_limit,
                                    float* hidden_scratch, float* out_accum, hipStream_t stream) {
-    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 7) / 8, M), dim3(256), 0, stream,
-                       x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
-    HIP_CHECK(hipGetLastError());
-    hipLaunchKernelGGL(down_proj_b2_accum_kernel, dim3((D + 7) / 8, M), dim3(256), 0, stream,
-                       hidden_scratch, M, D, FF, b2_w2, route_w, tok_ids, out_accum);
-    HIP_CHECK(hipGetLastError());
+    if (M == 1) {
+        hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 7) / 8, 1), dim3(256), 0, stream,
+                           x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(down_proj_b2_accum_kernel, dim3((D + 7) / 8, 1), dim3(256), 0, stream,
+                           hidden_scratch, M, D, FF, b2_w2, route_w, tok_ids, out_accum);
+        HIP_CHECK(hipGetLastError());
+    } else {
+        hipLaunchKernelGGL(gate_up_swiglu_b2_multi_kernel, dim3((FF + 7) / 8, (M + 7) / 8), dim3(256), 0, stream,
+                           x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(down_proj_b2_accum_multi_kernel, dim3((D + 7) / 8, (M + 7) / 8), dim3(256), 0, stream,
+                           hidden_scratch, M, D, FF, b2_w2, route_w, tok_ids, out_accum);
+        HIP_CHECK(hipGetLastError());
+    }
 }
 
 void launch_sparse_attn(const float* q, const float* kv, const float* attn_sink,

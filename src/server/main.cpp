@@ -42,6 +42,7 @@ struct ServerArgs {
     std::string config_path;
     std::string tokenizer_path;
     std::string b2_pack_path;
+    std::string mtp_b2_pack_path;
     std::string plane_pack_path;
     std::string codebook_path;
     std::string engram_meta_path;
@@ -118,6 +119,7 @@ void print_usage(const char* prog) {
         "  --config <path>         Path to config.json (auto-detected from --model-dir)\n"
         "  --tokenizer <path>      Path to HuggingFace tokenizer.json\n"
         "  --b2-pack <path>        Path to HV41B2PK expert pack (enables io_uring ExpertCache)\n"
+        "  --mtp-b2-pack <path>    Path to MTP HV41B2PK pack (auto-detected beside --b2-pack)\n"
         "  --plane-pack <path>     Path to HV41PLPK correction plane pack\n"
         "  --codebook <path>       Path to HV41CB02 plane codebook (auto beside --plane-pack)\n"
         "  --engram-meta <path>    Path to HV41ENG2 engram_meta.bin\n"
@@ -152,6 +154,8 @@ bool parse_args(int argc, char** argv, ServerArgs& args, bool& show_help) {
             args.tokenizer_path = argv[++i];
         } else if (a == "--b2-pack" && i + 1 < argc) {
             args.b2_pack_path = argv[++i];
+        } else if (a == "--mtp-b2-pack" && i + 1 < argc) {
+            args.mtp_b2_pack_path = argv[++i];
         } else if (a == "--plane-pack" && i + 1 < argc) {
             args.plane_pack_path = argv[++i];
         } else if (a == "--codebook" && i + 1 < argc) {
@@ -378,10 +382,57 @@ int main(int argc, char** argv) {
                      entries.size(), args.cache_gb);
     }
 
+    // Optional MTP b2 pack (auto-detected beside --b2-pack as mtp_experts.b2pk)
+    int mtp_b2_fd = -1;
+    bool has_mtp_b2 = false;
+    if (expert_cache) {
+        std::string mtp_path = args.mtp_b2_pack_path;
+        if (mtp_path.empty() && !args.b2_pack_path.empty()) {
+            const auto cand = std::filesystem::path(args.b2_pack_path).parent_path() / "mtp_experts.b2pk";
+            if (std::filesystem::exists(cand)) mtp_path = cand.string();
+        }
+        if (!mtp_path.empty()) {
+            mtp_b2_fd = ::open(mtp_path.c_str(), O_RDONLY | O_DIRECT);
+            if (mtp_b2_fd < 0) mtp_b2_fd = ::open(mtp_path.c_str(), O_RDONLY);
+            B2PackHeaderDisk mhdr{};
+            if (mtp_b2_fd >= 0 && pread_all(mtp_b2_fd, &mhdr, sizeof(mhdr), 0) &&
+                std::memcmp(mhdr.magic, "HV41B2PK", 8) == 0) {
+                const std::string midx_path = mtp_path + ".idx";
+                int mix_fd = ::open(midx_path.c_str(), O_RDONLY);
+                B2IndexHeaderDisk mix_hdr{};
+                if (mix_fd >= 0 && pread_all(mix_fd, &mix_hdr, sizeof(mix_hdr), 0) &&
+                    std::memcmp(mix_hdr.magic, "HV41B2IX", 8) == 0) {
+                    std::vector<B2IndexEntryDisk> mentries(mix_hdr.count);
+                    if (mix_hdr.count > 0 &&
+                        pread_all(mix_fd, mentries.data(),
+                                  mentries.size() * sizeof(B2IndexEntryDisk), sizeof(mix_hdr))) {
+                        for (const auto& e : mentries) {
+                            expert_cache->register_location(
+                                static_cast<uint16_t>(1000u + e.layer),
+                                static_cast<uint16_t>(e.expert),
+                                mtp_b2_fd, e.offset,
+                                static_cast<std::size_t>(mhdr.expert_record_bytes),
+                                true);
+                        }
+                        has_mtp_b2 = true;
+                        std::fprintf(stderr, "[promethevs-server] attached MTP b2 store: %zu experts from %s\n",
+                                     mentries.size(), mtp_path.c_str());
+                    }
+                }
+                if (mix_fd >= 0) ::close(mix_fd);
+            }
+            if (!has_mtp_b2 && mtp_b2_fd >= 0) {
+                ::close(mtp_b2_fd);
+                mtp_b2_fd = -1;
+            }
+        }
+    }
+
     // 4. Initialize model
     auto model = std::make_unique<promethevs::model::DeepSeekV41Model>(
         cfg, backend.get(), expert_cache.get());
     model->set_expert_skip(args.expert_skip);
+    model->set_has_mtp_b2(has_mtp_b2);
     if (b2_w1_sec > 0) {
         model->set_b2_section_sizes(b2_w1_sec, b2_w2_sec, b2_w3_sec);
     }
@@ -641,5 +692,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[promethevs-server] shutting down...\n");
     server.stop();
     if (b2_fd >= 0) ::close(b2_fd);
+    if (mtp_b2_fd >= 0) ::close(mtp_b2_fd);
     return 0;
 }

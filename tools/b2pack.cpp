@@ -102,13 +102,15 @@ bool is_e8m0_scale_dtype(promethevs::fmt::DType dt) {
 
 bool find_expert_tensors(const promethevs::fmt::SafetensorsIndex& st,
                          uint32_t layer, uint32_t exp, uint32_t m,
+                         bool mtp_mode,
                          promethevs::fmt::TensorView& w_view,
                          promethevs::fmt::TensorView& s_view,
                          std::string& tried_name) {
     static const char* kNames1214[3] = {"w1", "w2", "w3"};
     static const char* kNamesLegacy[3] = {"gate_proj", "down_proj", "up_proj"};
 
-    std::string base1214 = "layers." + std::to_string(layer) +
+    const std::string prefix = mtp_mode ? "mtp." : "layers.";
+    std::string base1214 = prefix + std::to_string(layer) +
                            ".ffn.experts." + std::to_string(exp) + "." + kNames1214[m];
     tried_name = base1214 + ".weight";
     w_view = st.get_tensor(tried_name);
@@ -118,6 +120,8 @@ bool find_expert_tensors(const promethevs::fmt::SafetensorsIndex& st,
         if (!s_view.valid()) s_view = st.get_tensor(base1214 + ".weight_scale");
         return true;
     }
+
+    if (mtp_mode) return false;
 
     std::string baseLegacy = "model.layers." + std::to_string(layer) +
                              ".mlp.experts." + std::to_string(exp) + "." + kNamesLegacy[m];
@@ -144,6 +148,7 @@ void print_usage(const char* prog) {
         "  --experts <N>          Number of experts per layer (default: 256)\n"
         "  --hidden <D>           Hidden dimension D (default: 5120)\n"
         "  --intermediate <FF>    Intermediate dimension FF (default: 2304)\n"
+        "  --mtp                  Pack MTP/DSpark experts (mtp.{L}.ffn.experts.{E}.*)\n"
         "  --verify               Read back and verify every written section\n"
         "  --help                 Show this help message\n",
         prog);
@@ -161,6 +166,7 @@ int main(int argc, char** argv) {
     uint32_t D = 5120;
     uint32_t FF = 2304;
     bool verify = false;
+    bool mtp_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -183,6 +189,8 @@ int main(int argc, char** argv) {
             D = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--intermediate" && i + 1 < argc) {
             FF = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--mtp") {
+            mtp_mode = true;
         } else if (arg == "--verify") {
             verify = true;
         } else {
@@ -297,7 +305,7 @@ int main(int argc, char** argv) {
                 for (uint32_t m = 0; m < 3; ++m) {
                     promethevs::fmt::TensorView w_view, s_view;
                     std::string tried_name;
-                    if (!find_expert_tensors(st, layer, exp, m, w_view, s_view, tried_name)) {
+                    if (!find_expert_tensors(st, layer, exp, m, mtp_mode, w_view, s_view, tried_name)) {
                         std::fprintf(stderr, "Missing tensor: %s (and legacy alias)\n", tried_name.c_str());
                         b_err[static_cast<size_t>(bi)] = 1;
                         break;

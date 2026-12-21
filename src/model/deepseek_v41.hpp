@@ -201,6 +201,7 @@ public:
                           std::vector<uint8_t> b2_w3);
 
     void set_expert_skip(float threshold) { expert_skip_threshold_ = threshold; }
+    void set_has_mtp_b2(bool v) { has_mtp_b2_ = v; }
 
     void init_engram_hash(uint64_t seed = 0x517cc1b727220a95ULL);
 
@@ -279,6 +280,7 @@ private:
     std::size_t b2_w3_bytes_ = 0;
     EngramMeta engram_meta_;
     float expert_skip_threshold_ = 0.0f;
+    bool has_mtp_b2_ = false;
 
     // Precomputed RoPE tables: [max_seq_len, qk_rope_head_dim / 2]
     std::vector<float> rope_cos_;
