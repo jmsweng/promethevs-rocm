@@ -83,7 +83,8 @@ __global__ void fp4_act_quant_inplace_kernel(float* __restrict__ x, int M, int K
 
 // ---------------------------------------------------------------------------
 // 3. linear_fp8: strict K-block order, 4 warps = 4 output rows per block.
-//    Grid: ((N+3)/4, M), Block: 128 threads (4 wave32s).
+//    When M <= 8, reuses each loaded weight byte across all M tokens in registers!
+//    Grid: ((N+3)/4, (M+7)/8), Block: 128 threads (4 wave32s).
 // ---------------------------------------------------------------------------
 __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
                                   const float* __restrict__ a_s,
@@ -94,28 +95,34 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + warp_id;
-    const int m = blockIdx.y;
-    if (m >= M || n >= N) return;
+    const int m0 = blockIdx.y * 8;
+    const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
+    if (m_cnt <= 0 || n >= N) return;
 
     const int kb_cnt = K / 32;
-    const uint8_t* am = a_q + static_cast<std::size_t>(m) * K;
-    const float* asm_ = a_s + static_cast<std::size_t>(m) * kb_cnt;
     const uint8_t* wn = w_q + static_cast<std::size_t>(n) * K;
     const float* wsn = w_s + static_cast<std::size_t>(n / 32) * kb_cnt;
 
-    float acc = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int kb = 0; kb < kb_cnt; ++kb) {
         const int k_idx = kb * 32 + lane;
-        float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            p += __shfl_down(p, offset, 32);
-        }
-        if (lane == 0) {
-            acc += p * asm_[kb] * wsn[kb];
+        const float wv = e4m3_decode_dev(wn[k_idx]);
+        const float ws = wsn[kb];
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            const int m = m0 + mi;
+            float p = e4m3_decode_dev(a_q[static_cast<std::size_t>(m) * K + k_idx]) * wv;
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                p += __shfl_down(p, offset, 32);
+            }
+            if (lane == 0) {
+                acc[mi] += p * a_s[static_cast<std::size_t>(m) * kb_cnt + kb] * ws;
+            }
         }
     }
     if (lane == 0) {
-        out[static_cast<std::size_t>(m) * N + n] = acc;
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            out[static_cast<std::size_t>(m0 + mi) * N + n] = acc[mi];
+        }
     }
 }
 
@@ -133,9 +140,10 @@ __global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n_tot = blockIdx.x * 4 + warp_id;
-    const int m = blockIdx.y;
+    const int m0 = blockIdx.y * 8;
+    const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
     const int total_out = G * out_g;
-    if (m >= M || n_tot >= total_out) return;
+    if (m_cnt <= 0 || n_tot >= total_out) return;
 
     const int g = n_tot / out_g;
     const int n_local = n_tot - g * out_g;
@@ -144,24 +152,31 @@ __global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
     const int total_in = G * in_g;
     const int total_kb = G * kb_cnt;
 
-    const uint8_t* am = a_q + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g;
-    const float* asm_ = a_s + static_cast<std::size_t>(m) * total_kb + static_cast<std::size_t>(g) * kb_cnt;
     const uint8_t* wn = w_q + static_cast<std::size_t>(n_tot) * in_g;
     const float* wsn = w_s + (static_cast<std::size_t>(g) * nb_g + static_cast<std::size_t>(n_local / 32)) * kb_cnt;
 
-    float acc = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int kb = 0; kb < kb_cnt; ++kb) {
         const int k_idx = kb * 32 + lane;
-        float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            p += __shfl_down(p, offset, 32);
-        }
-        if (lane == 0) {
-            acc += p * asm_[kb] * wsn[kb];
+        const float wv = e4m3_decode_dev(wn[k_idx]);
+        const float ws = wsn[kb];
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            const int m = m0 + mi;
+            const uint8_t* am = a_q + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g;
+            const float* asm_ = a_s + static_cast<std::size_t>(m) * total_kb + static_cast<std::size_t>(g) * kb_cnt;
+            float p = e4m3_decode_dev(am[k_idx]) * wv;
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                p += __shfl_down(p, offset, 32);
+            }
+            if (lane == 0) {
+                acc[mi] += p * asm_[kb] * ws;
+            }
         }
     }
     if (lane == 0) {
-        out[static_cast<std::size_t>(m) * total_out + n_tot] = acc;
+        for (int mi = 0; mi < m_cnt; ++mi) {
+            out[static_cast<std::size_t>(m0 + mi) * total_out + n_tot] = acc[mi];
+        }
     }
 }
 
@@ -560,7 +575,8 @@ __global__ void down_proj_b2_accum_kernel(const float* __restrict__ hidden, int 
 
 // ---------------------------------------------------------------------------
 // 6. sparse_attn: 64-wide blocks, BF16 cast on p, attn_sink added last.
-//    Grid: (H, M, B), Block: 64 threads.
+//    Coalesced dot products: all 64 threads cooperate across D for each KV row!
+//    Grid: (H, M, B), Block: 64 threads (2 wave32s).
 // ---------------------------------------------------------------------------
 __global__ void sparse_attn_kernel(const float* __restrict__ q,
                                    const float* __restrict__ kv,
@@ -574,19 +590,24 @@ __global__ void sparse_attn_kernel(const float* __restrict__ q,
     if (b >= B || m >= M || h >= H) return;
 
     const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const float* q_bmh = q + ((static_cast<std::size_t>(b) * M + m) * H + h) * D;
     const float* kv_b = kv + static_cast<std::size_t>(b) * S * D;
     const int32_t* idx_bm = topk_idxs + (static_cast<std::size_t>(b) * M + m) * topk;
     float* o_bmh = out + ((static_cast<std::size_t>(b) * M + m) * H + h) * D;
 
     extern __shared__ float smem[];
-    float* s_scores = smem;
-    float* s_p = smem + 64;
-    int32_t* s_pos = reinterpret_cast<int32_t*>(smem + 128);
-    float* s_acc = smem + 192;
+    float* s_scores = smem;                                    // [64]
+    float* s_p = smem + 64;                                    // [64]
+    int32_t* s_pos = reinterpret_cast<int32_t*>(smem + 128);   // [64]
+    float* s_warp = smem + 192;                                // [2]
+    float* s_acc = smem + 194;                                 // [D]
+    float* s_q = smem + 194 + D;                               // [D]
 
     for (int d = tid; d < D; d += 64) {
         s_acc[d] = 0.0f;
+        s_q[d] = q_bmh[d];
     }
     __syncthreads();
 
@@ -596,23 +617,34 @@ __global__ void sparse_attn_kernel(const float* __restrict__ q,
     for (int blk = 0; blk < topk; blk += 64) {
         const int j = blk + tid;
         int32_t pos = -1;
-        float sc = -INFINITY;
         if (j < topk) {
-            pos = idx_bm[j];
-            if (pos >= 0 && pos < S) {
-                const float* kv_p = kv_b + static_cast<std::size_t>(pos) * D;
-                float dot = 0.0f;
-                for (int d = 0; d < D; ++d) {
-                    dot += q_bmh[d] * kv_p[d];
-                }
-                sc = dot * softmax_scale;
-            } else {
-                pos = -1;
-            }
+            const int32_t raw_pos = idx_bm[j];
+            if (raw_pos >= 0 && raw_pos < S) pos = raw_pos;
         }
         s_pos[tid] = pos;
-        s_scores[tid] = sc;
+        s_scores[tid] = -INFINITY;
         __syncthreads();
+
+        // Coalesced dot product: all 64 threads stride across D together for each valid KV row.
+        for (int i = 0; i < 64; ++i) {
+            const int32_t p_idx = s_pos[i];
+            if (p_idx >= 0) {
+                const float* kv_p = kv_b + static_cast<std::size_t>(p_idx) * D;
+                float partial = 0.0f;
+                for (int d = tid; d < D; d += 64) {
+                    partial += s_q[d] * kv_p[d];
+                }
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    partial += __shfl_down(partial, offset, 32);
+                }
+                if (lane == 0) s_warp[warp_id] = partial;
+                __syncthreads();
+                if (tid == 0) {
+                    s_scores[i] = (s_warp[0] + s_warp[1]) * softmax_scale;
+                }
+                __syncthreads();
+            }
+        }
 
         float m_blk = s_scores[0];
         for (int i = 1; i < 64; ++i) {
@@ -920,14 +952,14 @@ void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e
 
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
                        int M, int N, int K, float* out, hipStream_t stream) {
-    dim3 grid((N + 3) / 4, M);
+    dim3 grid((N + 3) / 4, (M + 7) / 8);
     hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
     HIP_CHECK(hipGetLastError());
 }
 
 void launch_grouped_wo_a_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
                              int M, int G, int out_g, int in_g, float* out, hipStream_t stream) {
-    dim3 grid((G * out_g + 3) / 4, M);
+    dim3 grid((G * out_g + 3) / 4, (M + 7) / 8);
     hipLaunchKernelGGL(grouped_wo_a_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, G, out_g, in_g, out);
     HIP_CHECK(hipGetLastError());
 }
@@ -997,7 +1029,7 @@ void launch_expert_b2_swiglu_accum(const float* x, int M, int D, int FF,
 void launch_sparse_attn(const float* q, const float* kv, const float* attn_sink,
                         const int32_t* topk_idxs, int B, int M, int H, int D, int S, int topk,
                         float softmax_scale, float* out, hipStream_t stream) {
-    const std::size_t smem_bytes = (192 + static_cast<std::size_t>(D)) * sizeof(float);
+    const std::size_t smem_bytes = (194 + 2 * static_cast<std::size_t>(D)) * sizeof(float);
     hipLaunchKernelGGL(sparse_attn_kernel, dim3(H, M, B), dim3(64), smem_bytes, stream,
                        q, kv, attn_sink, topk_idxs, B, M, H, D, S, topk, softmax_scale, out);
     HIP_CHECK(hipGetLastError());

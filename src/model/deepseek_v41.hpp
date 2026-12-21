@@ -131,11 +131,20 @@ public:
     };
 
     struct DSparkWeights {
+        std::vector<float> attn_hc_mix;
+        std::vector<float> attn_hc_scale;
+        std::vector<float> attn_hc_base;
+        std::vector<float> ffn_hc_mix;
+        std::vector<float> ffn_hc_scale;
+        std::vector<float> ffn_hc_base;
+
         std::vector<float> attn_norm;  // [D]
         LinearFP8 wq_a;
         std::vector<float> q_norm;
         LinearFP8 wq_b;
         LinearFP8 wkv;
+        std::vector<float> kv_norm;
+        std::vector<float> attn_sink;
         LinearFP8 wo_a;
         LinearFP8 wo_b;
 
@@ -147,6 +156,15 @@ public:
         LinearFP8 shared_w2;
         LinearFP8 shared_w3;
 
+        // 1214 DSpark specific (mtp.0: main_proj/main_norm; mtp.last: norm/markov_head/confidence_head)
+        LinearFP8 main_proj;             // [D, D * num_target_layers]
+        std::vector<float> main_norm;    // [D]
+        std::vector<float> norm;         // [D]
+        std::vector<float> markov_embed; // [vocab_size, dspark_markov_rank]
+        std::vector<float> markov_head;  // [vocab_size, dspark_markov_rank]
+        std::vector<float> conf_proj;    // [D + dspark_markov_rank]
+
+        // Legacy synthetic/1017 DSpark fields
         std::vector<float> hidden_proj;  // [D, D * num_target_layers]
         std::vector<float> markov_u;     // [dspark_markov_rank, D]
         std::vector<float> markov_v;     // [vocab_size, dspark_markov_rank]

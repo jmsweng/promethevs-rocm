@@ -734,11 +734,20 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         const std::string p = "mtp." + std::to_string(j);
         if (!idx.has_tensor(p + ".attn_norm.weight")) continue;
 
+        read_tensor_f32(idx, p + ".hc_attn_fn", dw.attn_hc_mix, false);
+        read_tensor_f32(idx, p + ".hc_attn_scale", dw.attn_hc_scale, false);
+        read_tensor_f32(idx, p + ".hc_attn_base", dw.attn_hc_base, false);
+        read_tensor_f32(idx, p + ".hc_ffn_fn", dw.ffn_hc_mix, false);
+        read_tensor_f32(idx, p + ".hc_ffn_scale", dw.ffn_hc_scale, false);
+        read_tensor_f32(idx, p + ".hc_ffn_base", dw.ffn_hc_base, false);
+
         read_tensor_f32(idx, p + ".attn_norm.weight", dw.attn_norm, true);
         read_linear_fp8(idx, p + ".attn.wq_a", cfg_.q_lora_rank, D, dw.wq_a, true);
         read_tensor_f32(idx, p + ".attn.q_norm.weight", dw.q_norm, true);
         read_linear_fp8(idx, p + ".attn.wq_b", cfg_.n_heads * cfg_.head_dim, cfg_.q_lora_rank, dw.wq_b, true);
         read_linear_fp8(idx, p + ".attn.wkv", cfg_.head_dim, D, dw.wkv, true);
+        read_tensor_f32(idx, p + ".attn.kv_norm.weight", dw.kv_norm, false);
+        read_tensor_f32(idx, p + ".attn.attn_sink", dw.attn_sink, false);
         read_linear_fp8_any(idx, p + ".attn.wo_a", dw.wo_a, true);
         read_linear_fp8_any(idx, p + ".attn.wo_b", dw.wo_b, true);
 
@@ -757,6 +766,13 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         read_linear_fp8(idx, mp + ".shared_experts.w1", FF, D, dw.shared_w1, true);
         read_linear_fp8(idx, mp + ".shared_experts.w2", D, FF, dw.shared_w2, true);
         read_linear_fp8(idx, mp + ".shared_experts.w3", FF, D, dw.shared_w3, true);
+
+        read_linear_fp8_any(idx, p + ".main_proj", dw.main_proj, false);
+        read_tensor_f32(idx, p + ".main_norm.weight", dw.main_norm, false);
+        read_tensor_f32(idx, p + ".norm.weight", dw.norm, false);
+        read_tensor_f32(idx, p + ".markov_head.embed.weight", dw.markov_embed, false);
+        read_tensor_f32(idx, p + ".markov_head.head.weight", dw.markov_head, false);
+        read_tensor_f32(idx, p + ".confidence_head.proj.weight", dw.conf_proj, false);
 
         read_tensor_f32(idx, p + ".hidden_proj.weight", dw.hidden_proj, false);
         read_tensor_f32(idx, p + ".markov_u.weight", dw.markov_u, false);
@@ -1871,6 +1887,286 @@ void DeepSeekV41Model::forward_draft(ForwardState& state,
     if (state.dspark_window_kv.empty()) {
         state.init(cfg_);
     }
+    const auto& dw0 = mtp_layers_[0];
+    const auto& dw_last = mtp_layers_.back();
+
+    // Exact DeepSeek-V4.1-Flash-1214 3-stage DSpark/MTP speculative draft head.
+    if (cfg_.v41_1214_exact && !dw0.main_proj.empty() && !dw_last.markov_embed.empty() &&
+        !dw_last.markov_head.empty() && main_hidden != nullptr) {
+        const int D = cfg_.hidden_size;
+        const int FF = cfg_.moe_intermediate_size;
+        const int hc = cfg_.hc_mult;
+        const int H = cfg_.n_heads;
+        const int HD = cfg_.head_dim;
+        const int RD = cfg_.qk_rope_head_dim;
+        const int half_rd = RD / 2;
+        const int B_blk = cfg_.dspark_block_size;
+        const int S_win = cfg_.window_size;
+        const int n_mtp = static_cast<int>(mtp_layers_.size());
+        const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+        if (start_pos + 1 + B_blk >= cfg_.max_seq_len) {
+            out_tokens.clear();
+            out_conf.clear();
+            return;
+        }
+
+        // 1. Project main_hidden [1, 3*D] -> main_x [1, D]
+        std::vector<float> main_x(static_cast<std::size_t>(D));
+        run_linear(dw0.main_proj, main_hidden, 1, main_x.data(), stream);
+        if (!dw0.main_norm.empty()) {
+            backend_->rmsnorm(main_x.data(), dw0.main_norm.data(), 1, D, cfg_.norm_eps, main_x.data(), stream);
+        }
+
+        // 2. Build draft embeddings [B_blk, hc, D] = [anchor_token, noise, ..., noise]
+        std::vector<float> h(static_cast<std::size_t>(B_blk) * hc * D);
+        for (int b = 0; b < B_blk; ++b) {
+            const int32_t tok = (b == 0) ? anchor_token : cfg_.dspark_noise_token_id;
+            const float* emb = embed_weight_.data() + static_cast<std::size_t>(tok) * D;
+            for (int m = 0; m < hc; ++m) {
+                std::memcpy(h.data() + (static_cast<std::size_t>(b) * hc + m) * D,
+                            emb, static_cast<std::size_t>(D) * sizeof(float));
+            }
+        }
+
+        std::vector<float> cur_pre_mix(static_cast<std::size_t>(B_blk) * hc, 0.0f);
+        for (int b = 0; b < B_blk; ++b) cur_pre_mix[static_cast<std::size_t>(b) * hc] = 1.0f;
+
+        auto collapse_hc = [&](const float* h_ptr, const float* pm_ptr, std::vector<float>& out_d) {
+            out_d.assign(static_cast<std::size_t>(B_blk) * D, 0.0f);
+            for (int t = 0; t < B_blk; ++t) {
+                float* dst = out_d.data() + static_cast<std::size_t>(t) * D;
+                for (int m = 0; m < hc; ++m) {
+                    const float w = pm_ptr[static_cast<std::size_t>(t) * hc + m];
+                    const float* hm = h_ptr + (static_cast<std::size_t>(t) * hc + m) * D;
+                    for (int d = 0; d < D; ++d) dst[d] += w * hm[d];
+                }
+            }
+        };
+        auto apply_hc_post_1214 = [&](const float* comb, const float* post, const float* sub, float* h_ptr) {
+            std::vector<float> h_new(static_cast<std::size_t>(hc) * D);
+            for (int t = 0; t < B_blk; ++t) {
+                const float* ct = comb + static_cast<std::size_t>(t) * hc * hc;
+                const float* pt = post + static_cast<std::size_t>(t) * hc;
+                const float* st = sub + static_cast<std::size_t>(t) * D;
+                float* ht = h_ptr + static_cast<std::size_t>(t) * hc * D;
+                for (int out_m = 0; out_m < hc; ++out_m) {
+                    float* dst = h_new.data() + static_cast<std::size_t>(out_m) * D;
+                    const float pm = pt[out_m];
+                    for (int d = 0; d < D; ++d) dst[d] = pm * st[d];
+                    for (int in_k = 0; in_k < hc; ++in_k) {
+                        const float c_in_out = ct[in_k * hc + out_m];
+                        const float* hk = ht + static_cast<std::size_t>(in_k) * D;
+                        for (int d = 0; d < D; ++d) dst[d] += c_in_out * hk[d];
+                    }
+                }
+                std::memcpy(ht, h_new.data(), static_cast<std::size_t>(hc) * D * sizeof(float));
+            }
+        };
+
+        auto quant_dequant_kv = [&](float* kv_ptr, int rows) {
+            std::vector<uint8_t> kq(static_cast<std::size_t>(rows) * HD);
+            std::vector<float> ks(static_cast<std::size_t>(rows) * (HD / 32));
+            backend_->act_quant_fp8(kv_ptr, rows, HD, kq.data(), ks.data());
+            for (int r = 0; r < rows; ++r) {
+                float* dst = kv_ptr + static_cast<std::size_t>(r) * HD;
+                const uint8_t* qr = kq.data() + static_cast<std::size_t>(r) * HD;
+                const float* sr = ks.data() + static_cast<std::size_t>(r) * (HD / 32);
+                for (int b = 0; b < HD / 32; ++b) {
+                    const float sc = sr[b];
+                    for (int i = 0; i < 32; ++i) dst[b * 32 + i] = hv41rq::E4M3_TABLE[qr[b * 32 + i]] * sc;
+                }
+            }
+        };
+
+        std::vector<float> pre_out, post_out, comb_out, h_in;
+        std::vector<float> norm_buf(static_cast<std::size_t>(B_blk) * D);
+        std::vector<float> q_a(static_cast<std::size_t>(B_blk) * cfg_.q_lora_rank);
+        std::vector<float> q(static_cast<std::size_t>(B_blk) * H * HD);
+        std::vector<float> kv_new(static_cast<std::size_t>(B_blk) * HD);
+        std::vector<float> main_kv(static_cast<std::size_t>(HD));
+        std::vector<float> attn_out(static_cast<std::size_t>(B_blk) * H * HD);
+        std::vector<float> sub_out(static_cast<std::size_t>(B_blk) * D);
+
+        for (int j = 0; j < n_mtp; ++j) {
+            const auto& mj = mtp_layers_[static_cast<std::size_t>(j)];
+            auto& dkv = state.dspark_window_kv[static_cast<std::size_t>(j)];
+
+            // Write main_kv for start_pos into ring buffer.
+            run_linear(mj.wkv, main_x.data(), 1, main_kv.data(), stream);
+            if (!mj.kv_norm.empty()) {
+                backend_->rmsnorm(main_kv.data(), mj.kv_norm.data(), 1, HD, cfg_.norm_eps, main_kv.data(), stream);
+            }
+            apply_rope_interleaved_tail(main_kv.data(),
+                                        rope_cos_.data() + static_cast<std::size_t>(start_pos) * half_rd,
+                                        rope_sin_.data() + static_cast<std::size_t>(start_pos) * half_rd,
+                                        1, 1, RD, HD, false);
+            quant_dequant_kv(main_kv.data(), 1);
+            std::memcpy(dkv.data() + static_cast<std::size_t>(start_pos % S_win) * HD,
+                        main_kv.data(), static_cast<std::size_t>(HD) * sizeof(float));
+
+            // Attention sublayer
+            run_hc_pre(mj.attn_hc_mix, mj.attn_hc_scale, mj.attn_hc_base,
+                       h.data(), B_blk, pre_out, post_out, comb_out, h_in, stream);
+            collapse_hc(h.data(), cur_pre_mix.data(), h_in);
+            backend_->rmsnorm(h_in.data(), mj.attn_norm.data(), B_blk, D, cfg_.norm_eps, norm_buf.data(), stream);
+
+            run_linear(mj.wq_a, norm_buf.data(), B_blk, q_a.data(), stream);
+            backend_->rmsnorm(q_a.data(), mj.q_norm.data(), B_blk, cfg_.q_lora_rank, cfg_.norm_eps, q_a.data(), stream);
+            run_linear(mj.wq_b, q_a.data(), B_blk, q.data(), stream);
+            run_linear(mj.wkv, norm_buf.data(), B_blk, kv_new.data(), stream);
+            if (!mj.kv_norm.empty()) {
+                backend_->rmsnorm(kv_new.data(), mj.kv_norm.data(), B_blk, HD, cfg_.norm_eps, kv_new.data(), stream);
+            }
+
+            const std::size_t draft_rope_off = static_cast<std::size_t>(start_pos + 1) * half_rd;
+            apply_rope_interleaved_tail(q.data(), rope_cos_.data() + draft_rope_off,
+                                        rope_sin_.data() + draft_rope_off, B_blk, H, RD, HD, false);
+            apply_rope_interleaved_tail(kv_new.data(), rope_cos_.data() + draft_rope_off,
+                                        rope_sin_.data() + draft_rope_off, B_blk, 1, RD, HD, false);
+            quant_dequant_kv(kv_new.data(), B_blk);
+
+            const int S_tot = S_win + B_blk;
+            std::vector<float> kv_cat(static_cast<std::size_t>(S_tot) * HD);
+            std::memcpy(kv_cat.data(), dkv.data(), static_cast<std::size_t>(S_win) * HD * sizeof(float));
+            std::memcpy(kv_cat.data() + static_cast<std::size_t>(S_win) * HD,
+                        kv_new.data(), static_cast<std::size_t>(B_blk) * HD * sizeof(float));
+
+            const int w_cnt = std::min(S_win, start_pos + 1);
+            const int topk = w_cnt + B_blk;
+            std::vector<int32_t> topk_idxs(static_cast<std::size_t>(B_blk) * topk, -1);
+            for (int b = 0; b < B_blk; ++b) {
+                int32_t* row = topk_idxs.data() + static_cast<std::size_t>(b) * topk;
+                for (int i = 0; i < w_cnt; ++i) row[i] = i;
+                for (int i = 0; i < B_blk; ++i) row[w_cnt + i] = S_win + i;
+            }
+
+            backend_->sparse_attn(q.data(), kv_cat.data(),
+                                  mj.attn_sink.empty() ? nullptr : mj.attn_sink.data(),
+                                  topk_idxs.data(), 1, B_blk, H, HD, S_tot, topk,
+                                  softmax_scale, attn_out.data(), stream);
+            apply_rope_interleaved_tail(attn_out.data(), rope_cos_.data() + draft_rope_off,
+                                        rope_sin_.data() + draft_rope_off, B_blk, H, RD, HD, true);
+
+            std::vector<float> o_lora(static_cast<std::size_t>(B_blk) * static_cast<std::size_t>(mj.wo_a.N));
+            run_grouped_wo_a(mj.wo_a, attn_out.data(), B_blk, o_lora.data(), stream);
+            run_linear(mj.wo_b, o_lora.data(), B_blk, sub_out.data(), stream);
+
+            std::vector<float> attn_pre_saved = pre_out;
+            apply_hc_post_1214(comb_out.data(), post_out.data(), sub_out.data(), h.data());
+
+            // FFN sublayer
+            run_hc_pre(mj.ffn_hc_mix, mj.ffn_hc_scale, mj.ffn_hc_base,
+                       h.data(), B_blk, pre_out, post_out, comb_out, h_in, stream);
+            collapse_hc(h.data(), attn_pre_saved.data(), h_in);
+            backend_->rmsnorm(h_in.data(), mj.ffn_norm.data(), B_blk, D, cfg_.norm_eps, norm_buf.data(), stream);
+
+            const int E = cfg_.dspark_n_routed_experts;
+            const int K_act = cfg_.dspark_n_activated_experts;
+            std::vector<float> rlogits(static_cast<std::size_t>(B_blk) * E);
+            backend_->linear_f32(norm_buf.data(), mj.gate_w.data(), B_blk, E, D, rlogits.data(), stream);
+            std::vector<float> rw(static_cast<std::size_t>(B_blk) * K_act);
+            std::vector<int32_t> ridx(static_cast<std::size_t>(B_blk) * K_act);
+            backend_->moe_gate_topk(rlogits.data(), mj.gate_bias.empty() ? nullptr : mj.gate_bias.data(),
+                                    B_blk, E, K_act, cfg_.route_scale, rw.data(), ridx.data(), stream);
+
+            std::fill(sub_out.begin(), sub_out.end(), 0.0f);
+            if (st_index_) {
+                struct MtpAssign { int tok; float rw; };
+                std::map<int, std::vector<MtpAssign>> groups;
+                for (int b = 0; b < B_blk; ++b) {
+                    for (int k = 0; k < K_act; ++k) {
+                        groups[ridx[static_cast<std::size_t>(b) * K_act + k]].push_back(
+                            MtpAssign{b, rw[static_cast<std::size_t>(b) * K_act + k]});
+                    }
+                }
+                std::vector<float> bx, brw, bout;
+                for (const auto& kv : groups) {
+                    const std::string ep = "mtp." + std::to_string(j) + ".ffn.experts." + std::to_string(kv.first);
+                    auto tc1 = st_index_->get_tensor(ep + ".w1.weight");
+                    auto ts1 = st_index_->get_tensor(ep + ".w1.scale");
+                    auto tc2 = st_index_->get_tensor(ep + ".w2.weight");
+                    auto ts2 = st_index_->get_tensor(ep + ".w2.scale");
+                    auto tc3 = st_index_->get_tensor(ep + ".w3.weight");
+                    auto ts3 = st_index_->get_tensor(ep + ".w3.scale");
+                    if (!tc1.valid() || !ts1.valid() || !tc2.valid() || !ts2.valid() || !tc3.valid() || !ts3.valid()) continue;
+                    const int M_e = static_cast<int>(kv.second.size());
+                    bx.resize(static_cast<std::size_t>(M_e) * D);
+                    brw.resize(static_cast<std::size_t>(M_e));
+                    bout.resize(static_cast<std::size_t>(M_e) * D);
+                    for (int i = 0; i < M_e; ++i) {
+                        std::memcpy(bx.data() + static_cast<std::size_t>(i) * D,
+                                    norm_buf.data() + static_cast<std::size_t>(kv.second[i].tok) * D,
+                                    static_cast<std::size_t>(D) * sizeof(float));
+                        brw[static_cast<std::size_t>(i)] = kv.second[i].rw;
+                    }
+                    backend_->expert_fp4_swiglu(bx.data(), M_e, D, FF,
+                                                tc1.ptr, ts1.ptr, tc2.ptr, ts2.ptr, tc3.ptr, ts3.ptr,
+                                                brw.data(), cfg_.swiglu_limit, bout.data(), stream);
+                    for (int i = 0; i < M_e; ++i) {
+                        float* ot = sub_out.data() + static_cast<std::size_t>(kv.second[i].tok) * D;
+                        const float* bi = bout.data() + static_cast<std::size_t>(i) * D;
+                        for (int d = 0; d < D; ++d) ot[d] += bi[d];
+                    }
+                }
+            }
+            {
+                std::vector<float> sg(static_cast<std::size_t>(B_blk) * FF);
+                std::vector<float> su(static_cast<std::size_t>(B_blk) * FF);
+                std::vector<float> sh(static_cast<std::size_t>(B_blk) * FF);
+                std::vector<float> so(static_cast<std::size_t>(B_blk) * D);
+                run_linear(mj.shared_w1, norm_buf.data(), B_blk, sg.data(), stream);
+                run_linear(mj.shared_w3, norm_buf.data(), B_blk, su.data(), stream);
+                for (std::size_t i = 0; i < sh.size(); ++i) sh[i] = swiglu_scalar(sg[i], su[i], cfg_.swiglu_limit);
+                run_linear(mj.shared_w2, sh.data(), B_blk, so.data(), stream);
+                for (std::size_t i = 0; i < sub_out.size(); ++i) sub_out[i] += so[i];
+            }
+            apply_hc_post_1214(comb_out.data(), post_out.data(), sub_out.data(), h.data());
+            cur_pre_mix = pre_out;
+        }
+
+        // 3. Final head + sequential Markov refinement + confidence score
+        std::vector<float> x_fin;
+        collapse_hc(h.data(), cur_pre_mix.data(), x_fin);
+        backend_->rmsnorm(x_fin.data(), dw_last.norm.data(), B_blk, D, cfg_.norm_eps, norm_buf.data(), stream);
+        const int V = cfg_.vocab_size;
+        const int R = cfg_.dspark_markov_rank;
+        std::vector<float> logits(static_cast<std::size_t>(B_blk) * V);
+        run_linear(head_weight_, norm_buf.data(), B_blk, logits.data(), stream);
+
+        out_tokens.resize(static_cast<std::size_t>(B_blk));
+        out_conf.resize(static_cast<std::size_t>(B_blk));
+        std::vector<float> bias(static_cast<std::size_t>(V));
+        int32_t prev_tok = anchor_token;
+        for (int i = 0; i < B_blk; ++i) {
+            const float* memb = dw_last.markov_embed.data() + static_cast<std::size_t>(prev_tok) * R;
+            backend_->linear_f32(memb, dw_last.markov_head.data(), 1, V, R, bias.data(), stream);
+            float* lg = logits.data() + static_cast<std::size_t>(i) * V;
+            int best_id = 0;
+            float best_val = lg[0] + bias[0];
+            for (int v = 1; v < V; ++v) {
+                const float val = lg[v] + bias[v];
+                if (val > best_val) {
+                    best_val = val;
+                    best_id = v;
+                }
+            }
+            out_tokens[static_cast<std::size_t>(i)] = best_id;
+            float conf = 0.5f;
+            if (static_cast<int>(dw_last.conf_proj.size()) == D + R) {
+                const float* xi = x_fin.data() + static_cast<std::size_t>(i) * D;
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += static_cast<double>(xi[d]) * dw_last.conf_proj[static_cast<std::size_t>(d)];
+                for (int r = 0; r < R; ++r) dot += static_cast<double>(memb[r]) * dw_last.conf_proj[static_cast<std::size_t>(D + r)];
+                conf = 1.0f / (1.0f + std::exp(-static_cast<float>(dot)));
+            }
+            out_conf[static_cast<std::size_t>(i)] = conf;
+            prev_tok = best_id;
+        }
+        state.dspark_pos = start_pos + 1;
+        return;
+    }
+
     const auto& dw = mtp_layers_[0];
     if (dw.routed_fp4.empty() || dw.markov_u.empty() || dw.markov_v.empty() || dw.conf_w.empty()) {
         out_tokens.clear();
