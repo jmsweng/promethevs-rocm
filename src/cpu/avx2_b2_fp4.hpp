@@ -156,7 +156,7 @@ inline void gemv_fp4(const uint8_t* codes, const uint8_t* scales,
             dot8_fp4_block32(c_ptrs, s_vals, x + cb * 32, acc);
         }
         for (int r = 0; r < 8; ++r) {
-            out[row0 + r] = static_cast<float>(acc[r]);
+            out[row0 + r] = static_cast<float>(acc[r] * 0.5);
         }
     }
 
@@ -170,7 +170,7 @@ inline void gemv_fp4(const uint8_t* codes, const uint8_t* scales,
                 hv41rq::E8M0_TABLE[scales[static_cast<std::size_t>(row) * kb + cb]]);
             acc += blk * s;
         }
-        out[row] = static_cast<float>(acc);
+        out[row] = static_cast<float>(acc * 0.5);
     }
 }
 
@@ -207,7 +207,7 @@ inline void gemv_b2(const uint8_t* b2_sec, const float* x, int N, int K, float* 
         }
         const int row0 = static_cast<int>(rt) * 8;
         for (int r = 0; r < 8; ++r) {
-            out[row0 + r] = static_cast<float>(acc[r]);
+            out[row0 + r] = static_cast<float>(acc[r] * 0.5);
         }
     }
 }

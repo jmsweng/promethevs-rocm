@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -618,6 +619,8 @@ bool DeepSeekV41Model::load_from_safetensors(const std::string& model_dirs, std:
         } else if (cr > 0 && idx.has_tensor(p + ".attn.compressor.wkv.weight")) {
             lw.has_compressor = true;
             read_linear_fp8_any(idx, p + ".attn.compressor.wkv", lw.comp_proj, true);
+            read_linear_fp8_any(idx, p + ".attn.compressor.wgate", lw.comp_wgate, false);
+            read_tensor_f32(idx, p + ".attn.compressor.norm.weight", lw.comp_norm, false);
         }
         if (is_in(cfg_.index_source_layers, l) && idx.has_tensor(p + ".attn.indexer.wq.weight")) {
             lw.has_indexer = true;
@@ -1311,6 +1314,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     using clk = std::chrono::steady_clock;
     const auto t_fwd0 = clk::now();
     double ms_engram = 0, ms_hc = 0, ms_attn = 0, ms_gate = 0, ms_exp = 0, ms_shared = 0, ms_head = 0;
+    int active_kv_src = -1;
 
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const auto tl0 = clk::now();
@@ -1409,61 +1413,167 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             }
         }
 
-        if (cr > 0) {
-            for (int t = 0; t < seqlen; ++t) {
-                const float* src = kv_new.data() + static_cast<std::size_t>(t) * HD;
-                for (int d = 0; d < HD; ++d) {
-                    lk.comp_kv_state[static_cast<std::size_t>(d)] += src[d];
-                }
-                ++lk.comp_partial_count;
-                if (lk.comp_partial_count == cr) {
-                    const float inv_cr = 1.0f / static_cast<float>(cr);
-                    for (int d = 0; d < HD; ++d) {
-                        lk.comp_kv_state[static_cast<std::size_t>(d)] *= inv_cr;
-                    }
-                    backend_->fp4_act_quant_inplace(lk.comp_kv_state.data(), 1, HD, 16, true);
-                    if (lk.comp_len * HD < static_cast<int>(lk.comp_kv.size())) {
-                        std::memcpy(lk.comp_kv.data() + static_cast<std::size_t>(lk.comp_len) * HD,
-                                    lk.comp_kv_state.data(),
-                                    static_cast<std::size_t>(HD) * sizeof(float));
-                        ++lk.comp_len;
-                    }
-                    std::fill(lk.comp_kv_state.begin(), lk.comp_kv_state.end(), 0.0f);
-                    lk.comp_partial_count = 0;
-                }
-            }
-        }
-
         const int S_win = cfg_.window_size;
-        const int topk = std::min(cfg_.window_size, cfg_.index_topk > 0 ? cfg_.index_topk : cfg_.window_size);
-        std::vector<int32_t> topk_idxs(static_cast<std::size_t>(seqlen) * topk, -1);
+        if (cfg_.v41_1214_exact && cr > 0) {
+            if (lw.has_compressor && !lw.comp_proj.empty()) {
+                active_kv_src = l;
+                std::vector<float> c_kv(static_cast<std::size_t>(seqlen) * HD);
+                run_linear(lw.comp_proj, norm_buf.data(), seqlen, c_kv.data(), stream);
+                if (cr == 1) {
+                    if (!lw.comp_norm.empty()) {
+                        backend_->rmsnorm(c_kv.data(), lw.comp_norm.data(), seqlen, HD,
+                                          cfg_.norm_eps, c_kv.data(), stream);
+                    }
+                    apply_rope_interleaved_tail(c_kv.data(),
+                                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
+                                                seqlen, 1, RD, HD, false);
+                    backend_->fp4_act_quant_inplace(c_kv.data(), seqlen, HD, 16, true);
+                    for (int t = 0; t < seqlen; ++t) {
+                        const int g_idx = start_pos + t;
+                        if ((g_idx + 1) * HD <= static_cast<int>(lk.comp_kv.size())) {
+                            std::memcpy(lk.comp_kv.data() + static_cast<std::size_t>(g_idx) * HD,
+                                        c_kv.data() + static_cast<std::size_t>(t) * HD,
+                                        static_cast<std::size_t>(HD) * sizeof(float));
+                        }
+                    }
+                    lk.comp_len = start_pos + seqlen;
+                } else {
+                    std::vector<float> c_sc(static_cast<std::size_t>(seqlen) * HD, 0.0f);
+                    if (!lw.comp_wgate.empty()) {
+                        run_linear(lw.comp_wgate, norm_buf.data(), seqlen, c_sc.data(), stream);
+                    }
+                    std::vector<float> pooled(static_cast<std::size_t>(HD));
+                    for (int t = 0; t < seqlen; ++t) {
+                        const int pos = start_pos + t;
+                        const int slot = pos % cr;
+                        std::memcpy(lk.comp_kv_state.data() + static_cast<std::size_t>(slot) * HD,
+                                    c_kv.data() + static_cast<std::size_t>(t) * HD,
+                                    static_cast<std::size_t>(HD) * sizeof(float));
+                        std::memcpy(lk.comp_score_state.data() + static_cast<std::size_t>(slot) * HD,
+                                    c_sc.data() + static_cast<std::size_t>(t) * HD,
+                                    static_cast<std::size_t>(HD) * sizeof(float));
+                        if ((pos + 1) % cr == 0) {
+                            for (int d = 0; d < HD; ++d) {
+                                float smax = -std::numeric_limits<float>::infinity();
+                                for (int s = 0; s < cr; ++s) {
+                                    smax = std::max(smax, lk.comp_score_state[static_cast<std::size_t>(s) * HD + d]);
+                                }
+                                float ssum = 0.0f;
+                                float val = 0.0f;
+                                for (int s = 0; s < cr; ++s) {
+                                    const float w = std::exp(lk.comp_score_state[static_cast<std::size_t>(s) * HD + d] - smax);
+                                    ssum += w;
+                                    val += w * lk.comp_kv_state[static_cast<std::size_t>(s) * HD + d];
+                                }
+                                pooled[static_cast<std::size_t>(d)] = (ssum > 0.0f) ? (val / ssum) : 0.0f;
+                            }
+                            if (!lw.comp_norm.empty()) {
+                                backend_->rmsnorm(pooled.data(), lw.comp_norm.data(), 1, HD,
+                                                  cfg_.norm_eps, pooled.data(), stream);
+                            }
+                            const int rope_pos = pos + 1 - cr;
+                            apply_rope_interleaved_tail(pooled.data(),
+                                                        cos_tbl + static_cast<std::size_t>(rope_pos) * half_rd,
+                                                        sin_tbl + static_cast<std::size_t>(rope_pos) * half_rd,
+                                                        1, 1, RD, HD, false);
+                            backend_->fp4_act_quant_inplace(pooled.data(), 1, HD, 16, true);
+                            const int g_idx = pos / cr;
+                            if ((g_idx + 1) * HD <= static_cast<int>(lk.comp_kv.size())) {
+                                std::memcpy(lk.comp_kv.data() + static_cast<std::size_t>(g_idx) * HD,
+                                            pooled.data(),
+                                            static_cast<std::size_t>(HD) * sizeof(float));
+                            }
+                            lk.comp_len = g_idx + 1;
+                        }
+                    }
+                }
+            }
 
-        if (lw.has_indexer) {
-            std::vector<float> idx_q(static_cast<std::size_t>(seqlen) * cfg_.index_n_heads * cfg_.index_head_dim);
-            std::vector<float> idx_k(static_cast<std::size_t>(seqlen) * cfg_.index_head_dim);
-            run_linear(lw.idx_wq, norm_buf.data(), seqlen, idx_q.data(), stream);
-            run_linear(lw.idx_wk, norm_buf.data(), seqlen, idx_k.data(), stream);
+            const int compress_len = (active_kv_src >= 0) ? ((start_pos + seqlen) / cr) : 0;
+            const int comp_topk = std::min(cfg_.index_topk > 0 ? cfg_.index_topk : compress_len, compress_len);
+            const int total_topk = S_win + comp_topk;
+            std::vector<int32_t> topk_idxs(static_cast<std::size_t>(seqlen) * total_topk, -1);
+
             for (int t = 0; t < seqlen; ++t) {
-                std::memcpy(lk.index_k_cache.data() + static_cast<std::size_t>(start_pos + t) * cfg_.index_head_dim,
-                            idx_k.data() + static_cast<std::size_t>(t) * cfg_.index_head_dim,
-                            static_cast<std::size_t>(cfg_.index_head_dim) * sizeof(float));
+                const int cur_pos = start_pos + t;
+                const int first_valid = std::max(0, cur_pos - S_win + 1);
+                const int w_cnt = std::min(S_win, cur_pos - first_valid + 1);
+                int32_t* row_idx = topk_idxs.data() + static_cast<std::size_t>(t) * total_topk;
+                for (int j = 0; j < w_cnt; ++j) {
+                    row_idx[j] = (cur_pos - j) % S_win;
+                }
+                const int c_avail = (cur_pos + 1) / cr;
+                const int c_cnt = std::min(comp_topk, c_avail);
+                const int c_start = std::max(0, c_avail - c_cnt);
+                for (int j = 0; j < c_cnt; ++j) {
+                    row_idx[S_win + j] = S_win + c_start + j;
+                }
             }
-        }
 
-        for (int t = 0; t < seqlen; ++t) {
-            const int cur_pos = start_pos + t;
-            const int first_valid = std::max(0, cur_pos - cfg_.window_size + 1);
-            const int count = std::min(topk, cur_pos - first_valid + 1);
-            for (int j = 0; j < count; ++j) {
-                const int p = cur_pos - j;
-                topk_idxs[static_cast<std::size_t>(t) * topk + j] = p % S_win;
+            if (compress_len > 0 && active_kv_src >= 0) {
+                const auto& src_lk = state.layers[static_cast<std::size_t>(active_kv_src)];
+                const int S_total = S_win + compress_len;
+                std::vector<float> kv_cat(static_cast<std::size_t>(S_total) * HD);
+                std::memcpy(kv_cat.data(), lk.window_kv.data(),
+                            static_cast<std::size_t>(S_win) * HD * sizeof(float));
+                std::memcpy(kv_cat.data() + static_cast<std::size_t>(S_win) * HD,
+                            src_lk.comp_kv.data(),
+                            static_cast<std::size_t>(compress_len) * HD * sizeof(float));
+                backend_->sparse_attn(q.data(), kv_cat.data(),
+                                      lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                      topk_idxs.data(), 1, seqlen, H, HD, S_total, total_topk,
+                                      softmax_scale, attn_out.data(), stream);
+            } else {
+                backend_->sparse_attn(q.data(), lk.window_kv.data(),
+                                      lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                      topk_idxs.data(), 1, seqlen, H, HD, S_win, total_topk,
+                                      softmax_scale, attn_out.data(), stream);
             }
-        }
+        } else {
+            if (cr > 0) {
+                for (int t = 0; t < seqlen; ++t) {
+                    const float* src = kv_new.data() + static_cast<std::size_t>(t) * HD;
+                    for (int d = 0; d < HD; ++d) {
+                        lk.comp_kv_state[static_cast<std::size_t>(d)] += src[d];
+                    }
+                    ++lk.comp_partial_count;
+                    if (lk.comp_partial_count == cr) {
+                        const float inv_cr = 1.0f / static_cast<float>(cr);
+                        for (int d = 0; d < HD; ++d) {
+                            lk.comp_kv_state[static_cast<std::size_t>(d)] *= inv_cr;
+                        }
+                        backend_->fp4_act_quant_inplace(lk.comp_kv_state.data(), 1, HD, 16, true);
+                        if (lk.comp_len * HD < static_cast<int>(lk.comp_kv.size())) {
+                            std::memcpy(lk.comp_kv.data() + static_cast<std::size_t>(lk.comp_len) * HD,
+                                        lk.comp_kv_state.data(),
+                                        static_cast<std::size_t>(HD) * sizeof(float));
+                            ++lk.comp_len;
+                        }
+                        std::fill(lk.comp_kv_state.begin(), lk.comp_kv_state.end(), 0.0f);
+                        lk.comp_partial_count = 0;
+                    }
+                }
+            }
 
-        backend_->sparse_attn(q.data(), lk.window_kv.data(),
-                              lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
-                              topk_idxs.data(), 1, seqlen, H, HD, S_win, topk,
-                              softmax_scale, attn_out.data(), stream);
+            const int topk = std::min(cfg_.window_size, cfg_.index_topk > 0 ? cfg_.index_topk : cfg_.window_size);
+            std::vector<int32_t> topk_idxs(static_cast<std::size_t>(seqlen) * topk, -1);
+
+            for (int t = 0; t < seqlen; ++t) {
+                const int cur_pos = start_pos + t;
+                const int first_valid = std::max(0, cur_pos - cfg_.window_size + 1);
+                const int count = std::min(topk, cur_pos - first_valid + 1);
+                for (int j = 0; j < count; ++j) {
+                    const int p = cur_pos - j;
+                    topk_idxs[static_cast<std::size_t>(t) * topk + j] = p % S_win;
+                }
+            }
+
+            backend_->sparse_attn(q.data(), lk.window_kv.data(),
+                                  lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                  topk_idxs.data(), 1, seqlen, H, HD, S_win, topk,
+                                  softmax_scale, attn_out.data(), stream);
+        }
 
         if (cfg_.v41_1214_exact) {
             apply_rope_interleaved_tail(attn_out.data(),
@@ -1519,8 +1629,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         // dispatched ONCE per layer during prefill (M_e tokens batched together) instead of
         // redundantly per token!
         struct TokAssign { int tok; int rank; float rw; };
-        std::unordered_map<int, std::vector<TokAssign>> exp_groups;
-        exp_groups.reserve(static_cast<std::size_t>(seqlen) * K_act);
+        std::map<int, std::vector<TokAssign>> exp_groups;
         for (int t = 0; t < seqlen; ++t) {
             for (int k = 0; k < K_act; ++k) {
                 const int eid = route_idx[static_cast<std::size_t>(t) * K_act + k];

@@ -203,7 +203,7 @@ __device__ __forceinline__ float fp4_row_dot_k(const float* __restrict__ xm,
             acc += p * e8m0_decode_dev(w_s_row[kb]);
         }
     }
-    return acc;
+    return acc * 0.5f;
 }
 
 __global__ void gate_up_swiglu_fp4_kernel(const float* __restrict__ x, int M, int D, int FF,
@@ -302,7 +302,7 @@ __device__ __forceinline__ float b2_row_dot_k(const float* __restrict__ xm,
             acc += p * e8m0_decode_dev(mtile[11 + r]);
         }
     }
-    return acc;
+    return acc * 0.5f;
 }
 
 __global__ void gate_up_swiglu_b2_kernel(const float* __restrict__ x, int M, int D, int FF,
@@ -474,21 +474,40 @@ __global__ void hc_split_sinkhorn_kernel(const float* __restrict__ mixes,
     for (int i = 0; i < hc_mult; ++i) {
         const float b_pre = hc_base ? hc_base[i] : 0.0f;
         const float b_post = hc_base ? hc_base[hc_mult + i] : 0.0f;
-        pre_t[i] = 1.0f / (1.0f + expf(-(mt[i] * s_pre + b_pre)));
+        pre_t[i] = 1.0f / (1.0f + expf(-(mt[i] * s_pre + b_pre))) + eps;
         post_t[i] = 2.0f / (1.0f + expf(-(mt[hc_mult + i] * s_post + b_post)));
     }
 
-    float max_c = -INFINITY;
-    for (int i = 0; i < comb_sz; ++i) {
-        const float b_c = hc_base ? hc_base[2 * hc_mult + i] : 0.0f;
-        const float v = mt[2 * hc_mult + i] * s_comb + b_c;
-        comb_t[i] = v;
-        if (v > max_c) max_c = v;
+    // Per-row softmax + eps (matches DeepSeek-V4.1 inference/kernel.py hc_split_sinkhorn_kernel)
+    for (int r = 0; r < hc_mult; ++r) {
+        float rmax = -INFINITY;
+        for (int c = 0; c < hc_mult; ++c) {
+            const int idx = r * hc_mult + c;
+            const float b_c = hc_base ? hc_base[2 * hc_mult + idx] : 0.0f;
+            const float v = mt[2 * hc_mult + idx] * s_comb + b_c;
+            comb_t[idx] = v;
+            if (v > rmax) rmax = v;
+        }
+        float rsum = 0.0f;
+        for (int c = 0; c < hc_mult; ++c) {
+            const int idx = r * hc_mult + c;
+            const float ev = expf(comb_t[idx] - rmax);
+            comb_t[idx] = ev;
+            rsum += ev;
+        }
+        const float inv = 1.0f / rsum;
+        for (int c = 0; c < hc_mult; ++c) {
+            comb_t[r * hc_mult + c] = comb_t[r * hc_mult + c] * inv + eps;
+        }
     }
-    for (int i = 0; i < comb_sz; ++i) {
-        comb_t[i] = expf(comb_t[i] - max_c);
+    // First column normalize
+    for (int c = 0; c < hc_mult; ++c) {
+        float csum = 0.0f;
+        for (int r = 0; r < hc_mult; ++r) csum += comb_t[r * hc_mult + c];
+        const float inv = 1.0f / (csum + eps);
+        for (int r = 0; r < hc_mult; ++r) comb_t[r * hc_mult + c] *= inv;
     }
-    for (int it = 0; it < iters; ++it) {
+    for (int it = 1; it < iters; ++it) {
         for (int r = 0; r < hc_mult; ++r) {
             float rsum = 0.0f;
             for (int c = 0; c < hc_mult; ++c) rsum += comb_t[r * hc_mult + c];

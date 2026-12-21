@@ -429,8 +429,10 @@ struct ForwardState {
             const int max_comp = (cr > 0) ? ((max_seq_len + cr - 1) / cr + 1) : 0;
             lk.comp_kv.assign(
                 static_cast<std::size_t>(max_comp) * static_cast<std::size_t>(cfg.head_dim), 0.0f);
-            lk.comp_kv_state.assign(static_cast<std::size_t>(cfg.head_dim), 0.0f);
-            lk.comp_score_state.assign(static_cast<std::size_t>(std::max(1, cr)), 0.0f);
+            lk.comp_kv_state.assign(
+                static_cast<std::size_t>(std::max(1, cr)) * static_cast<std::size_t>(cfg.head_dim), 0.0f);
+            lk.comp_score_state.assign(
+                static_cast<std::size_t>(std::max(1, cr)) * static_cast<std::size_t>(cfg.head_dim), 0.0f);
             lk.comp_partial_count = 0;
             lk.comp_len = 0;
             lk.index_k_cache.assign(

@@ -110,8 +110,10 @@ public:
 
         // Optional Compressor & Indexer
         bool has_compressor = false;
-        LinearFP8 comp_proj;           // [head_dim, head_dim]
-        std::vector<float> comp_score; // [head_dim]
+        LinearFP8 comp_proj;           // [head_dim, D] (1214 wkv) or [head_dim, head_dim]
+        LinearFP8 comp_wgate;          // [head_dim, D] (1214 wgate for cr > 1)
+        std::vector<float> comp_norm;  // [head_dim] (1214 compressor.norm.weight)
+        std::vector<float> comp_score; // [head_dim] (legacy)
 
         bool has_indexer = false;
         LinearFP8 idx_wq;              // [index_n_heads * index_head_dim, D]

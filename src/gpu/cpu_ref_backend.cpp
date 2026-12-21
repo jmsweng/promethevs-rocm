@@ -102,7 +102,7 @@ inline void gemm_fp4_scalar(const float* x, const uint8_t* codes, const uint8_t*
                 const double sc = static_cast<double>(hv41rq::E8M0_TABLE[scales[row * kb + cb]]);
                 acc += blk * sc;
             }
-            out[static_cast<std::size_t>(m) * N + row] = static_cast<float>(acc);
+            out[static_cast<std::size_t>(m) * N + row] = static_cast<float>(acc * 0.5);
         }
     }
 }
@@ -136,7 +136,7 @@ inline void gemm_b2_scalar(const float* x, const uint8_t* b2_sec,
             }
             const int row0 = static_cast<int>(rt) * 8;
             for (int r = 0; r < 8; ++r) {
-                om[row0 + r] = static_cast<float>(acc[r]);
+                om[row0 + r] = static_cast<float>(acc[r] * 0.5);
             }
         }
     }
@@ -419,21 +419,40 @@ void CpuRefBackend::hc_split_sinkhorn(const float* mixes, const float* hc_scale,
             const float b_post = hc_base ? hc_base[hc_mult + i] : 0.0f;
             const float z_pre = mt[i] * s_pre + b_pre;
             const float z_post = mt[hc_mult + i] * s_post + b_post;
-            pre_t[i] = 1.0f / (1.0f + std::exp(-z_pre));
+            pre_t[i] = 1.0f / (1.0f + std::exp(-z_pre)) + eps;
             post_t[i] = 2.0f / (1.0f + std::exp(-z_post));
         }
 
-        float max_c = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < comb_sz; ++i) {
-            const float b_c = hc_base ? hc_base[2 * hc_mult + i] : 0.0f;
-            const float v = mt[2 * hc_mult + i] * s_comb + b_c;
-            comb_t[i] = v;
-            max_c = std::max(max_c, v);
+        // Per-row softmax + eps (matches DeepSeek-V4.1 inference/kernel.py hc_split_sinkhorn_kernel)
+        for (int r = 0; r < hc_mult; ++r) {
+            float rmax = -std::numeric_limits<float>::infinity();
+            for (int c = 0; c < hc_mult; ++c) {
+                const int idx = r * hc_mult + c;
+                const float b_c = hc_base ? hc_base[2 * hc_mult + idx] : 0.0f;
+                const float v = mt[2 * hc_mult + idx] * s_comb + b_c;
+                comb_t[idx] = v;
+                rmax = std::max(rmax, v);
+            }
+            float rsum = 0.0f;
+            for (int c = 0; c < hc_mult; ++c) {
+                const int idx = r * hc_mult + c;
+                const float ev = std::exp(comb_t[idx] - rmax);
+                comb_t[idx] = ev;
+                rsum += ev;
+            }
+            const float inv = 1.0f / rsum;
+            for (int c = 0; c < hc_mult; ++c) {
+                comb_t[r * hc_mult + c] = comb_t[r * hc_mult + c] * inv + eps;
+            }
         }
-        for (int i = 0; i < comb_sz; ++i) {
-            comb_t[i] = std::exp(comb_t[i] - max_c);
+        // First column normalize
+        for (int c = 0; c < hc_mult; ++c) {
+            float csum = 0.0f;
+            for (int r = 0; r < hc_mult; ++r) csum += comb_t[r * hc_mult + c];
+            const float inv = 1.0f / (csum + eps);
+            for (int r = 0; r < hc_mult; ++r) comb_t[r * hc_mult + c] *= inv;
         }
-        for (int it = 0; it < iters; ++it) {
+        for (int it = 1; it < iters; ++it) {
             // Row normalize
             for (int r = 0; r < hc_mult; ++r) {
                 float rsum = 0.0f;
