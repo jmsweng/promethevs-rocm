@@ -395,7 +395,7 @@ void test_hip_parity() {
         hv41b2::encode_matrix(src_c.data(), src_s.data(), N, K, 0, 0, 0, b2_sec.data());
         std::vector<uint8_t> pl_sec;
         const int enc_rc = hv41pl::encode_section(
-            src_c.data(), src_s.data(), b2_sec.data(), N, K, 0, 0, 0, pl_sec, true);
+            src_c.data(), src_s.data(), b2_sec.data(), N, K, true, 0, 0, 0, pl_sec);
         check_true(enc_rc == 0, "plv1 encode_section");
 
         hv41pl::Tables tab(hv41pl::default_codebook());

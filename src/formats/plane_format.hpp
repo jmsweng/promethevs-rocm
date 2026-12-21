@@ -236,6 +236,7 @@ inline int encode_section(
     std::vector<uint64_t> group_zero(ngroups, 0);
 
     const int nt = detail::clamp_threads(nthreads);
+    (void)nt;
     int err = 0;
 
 #ifdef _OPENMP
@@ -654,6 +655,7 @@ inline int restore_matrix(
     }
     const Tables& tab = *tab_ptr;
     const int nt = detail::clamp_threads(nthreads);
+    (void)nt;
     int rc = 0;
 
 #ifdef _OPENMP
