@@ -83,9 +83,39 @@ __global__ void fp4_act_quant_inplace_kernel(float* __restrict__ x, int M, int K
 
 // ---------------------------------------------------------------------------
 // 3. linear_fp8: strict K-block order, 4 warps = 4 output rows per block.
-//    When M <= 8, reuses each loaded weight byte across all M tokens in registers!
-//    Grid: ((N+3)/4, (M+7)/8), Block: 128 threads (4 wave32s).
+//    M=1 fast path uses 1 accumulator register for max RDNA 4 wave occupancy.
 // ---------------------------------------------------------------------------
+__global__ void linear_fp8_m1_kernel(const uint8_t* __restrict__ a_q,
+                                     const float* __restrict__ a_s,
+                                     const uint8_t* __restrict__ w_q,
+                                     const float* __restrict__ w_s,
+                                     int N, int K,
+                                     float* __restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp_id;
+    if (n >= N) return;
+
+    const int kb_cnt = K / 32;
+    const uint8_t* wn = w_q + static_cast<std::size_t>(n) * K;
+    const float* wsn = w_s + static_cast<std::size_t>(n / 32) * kb_cnt;
+
+    float acc = 0.0f;
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        const int k_idx = kb * 32 + lane;
+        float p = e4m3_decode_dev(a_q[k_idx]) * e4m3_decode_dev(wn[k_idx]);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (lane == 0) {
+            acc += p * a_s[kb] * wsn[kb];
+        }
+    }
+    if (lane == 0) {
+        out[n] = acc;
+    }
+}
+
 __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
                                   const float* __restrict__ a_s,
                                   const uint8_t* __restrict__ w_q,
@@ -952,8 +982,12 @@ void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e
 
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
                        int M, int N, int K, float* out, hipStream_t stream) {
-    dim3 grid((N + 3) / 4, (M + 7) / 8);
-    hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    if (M == 1) {
+        hipLaunchKernelGGL(linear_fp8_m1_kernel, dim3((N + 3) / 4), dim3(128), 0, stream, a_q, a_s, w_q, w_s, N, K, out);
+    } else {
+        dim3 grid((N + 3) / 4, (M + 7) / 8);
+        hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
