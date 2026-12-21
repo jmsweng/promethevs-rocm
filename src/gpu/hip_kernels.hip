@@ -102,20 +102,19 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
     const uint8_t* wn = w_q + static_cast<std::size_t>(n) * K;
     const float* wsn = w_s + static_cast<std::size_t>(n / 32) * kb_cnt;
 
-    double acc = 0.0;
+    float acc = 0.0f;
     for (int kb = 0; kb < kb_cnt; ++kb) {
         const int k_idx = kb * 32 + tid;
-        double p = static_cast<double>(e4m3_decode_dev(am[k_idx])) *
-                   static_cast<double>(e4m3_decode_dev(wn[k_idx]));
+        float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
         for (int offset = 16; offset > 0; offset >>= 1) {
             p += __shfl_down(p, offset, 32);
         }
         if (tid == 0) {
-            acc += p * static_cast<double>(asm_[kb]) * static_cast<double>(wsn[kb]);
+            acc += p * asm_[kb] * wsn[kb];
         }
     }
     if (tid == 0) {
-        out[static_cast<std::size_t>(m) * N + n] = static_cast<float>(acc);
+        out[static_cast<std::size_t>(m) * N + n] = acc;
     }
 }
 
@@ -188,21 +187,20 @@ __global__ void linear_fp8_wmma_kernel(const uint8_t* __restrict__ a_q,
 // ---------------------------------------------------------------------------
 // 4. expert_fp4_swiglu: Gate+Up+SwiGLU, then Down+route_w.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ double fp4_row_dot_k(const float* __restrict__ xm,
-                                                const uint8_t* __restrict__ w_c_row,
-                                                const uint8_t* __restrict__ w_s_row,
-                                                int kb_cnt, int tid) {
-    double acc = 0.0;
+__device__ __forceinline__ float fp4_row_dot_k(const float* __restrict__ xm,
+                                               const uint8_t* __restrict__ w_c_row,
+                                               const uint8_t* __restrict__ w_s_row,
+                                               int kb_cnt, int tid) {
+    float acc = 0.0f;
     for (int kb = 0; kb < kb_cnt; ++kb) {
         const uint8_t byte_val = w_c_row[kb * 16 + (tid >> 1)];
         const uint8_t nib = (tid & 1) ? (byte_val >> 4) : (byte_val & 0xFu);
-        double p = static_cast<double>(e2m1_decode_dev(nib)) *
-                   static_cast<double>(xm[kb * 32 + tid]);
+        float p = e2m1_decode_dev(nib) * xm[kb * 32 + tid];
         for (int offset = 16; offset > 0; offset >>= 1) {
             p += __shfl_down(p, offset, 32);
         }
         if (tid == 0) {
-            acc += p * static_cast<double>(e8m0_decode_dev(w_s_row[kb]));
+            acc += p * e8m0_decode_dev(w_s_row[kb]);
         }
     }
     return acc;
@@ -224,13 +222,11 @@ __global__ void gate_up_swiglu_fp4_kernel(const float* __restrict__ x, int M, in
     const std::size_t kh = static_cast<std::size_t>(D) / 2;
     const float* xm = x + static_cast<std::size_t>(m) * D;
 
-    const double g = fp4_row_dot_k(xm, w1_c + static_cast<std::size_t>(f) * kh,
-                                   w1_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
-    const double u = fp4_row_dot_k(xm, w3_c + static_cast<std::size_t>(f) * kh,
-                                   w3_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
+    float gf = fp4_row_dot_k(xm, w1_c + static_cast<std::size_t>(f) * kh,
+                             w1_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
+    float uf = fp4_row_dot_k(xm, w3_c + static_cast<std::size_t>(f) * kh,
+                             w3_s + static_cast<std::size_t>(f) * kb_cnt, kb_cnt, tid);
     if (tid == 0) {
-        float gf = static_cast<float>(g);
-        float uf = static_cast<float>(u);
         if (swiglu_limit > 0.0f) {
             gf = fminf(gf, swiglu_limit);
             uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
@@ -254,11 +250,11 @@ __global__ void down_proj_fp4_kernel(const float* __restrict__ hidden, int M, in
     const std::size_t kh = static_cast<std::size_t>(FF) / 2;
     const float* hm = hidden + static_cast<std::size_t>(m) * FF;
 
-    const double acc = fp4_row_dot_k(hm, w2_c + static_cast<std::size_t>(d) * kh,
-                                     w2_s + static_cast<std::size_t>(d) * kb_cnt, kb_cnt, tid);
+    const float acc = fp4_row_dot_k(hm, w2_c + static_cast<std::size_t>(d) * kh,
+                                    w2_s + static_cast<std::size_t>(d) * kb_cnt, kb_cnt, tid);
     if (tid == 0) {
         const float rw = route_w ? route_w[m] : 1.0f;
-        out[static_cast<std::size_t>(m) * D + d] = static_cast<float>(acc) * rw;
+        out[static_cast<std::size_t>(m) * D + d] = acc * rw;
     }
 }
 
@@ -276,9 +272,9 @@ __device__ __forceinline__ uint32_t extract_b2_rank(const uint8_t* mtile, int r)
     return (w >> shift) & 0x7FFu;
 }
 
-__device__ __forceinline__ double b2_row_dot_k(const float* __restrict__ xm,
-                                               const uint8_t* __restrict__ b2_sec,
-                                               int N, int K, int row, int tid) {
+__device__ __forceinline__ float b2_row_dot_k(const float* __restrict__ xm,
+                                              const uint8_t* __restrict__ b2_sec,
+                                              int N, int K, int row, int tid) {
     const std::size_t ncb = static_cast<std::size_t>(K) / 32;
     const std::size_t nt = (static_cast<std::size_t>(N) / 8) * ncb;
     const uint8_t* codes_base = b2_sec;
@@ -289,7 +285,7 @@ __device__ __forceinline__ double b2_row_dot_k(const float* __restrict__ xm,
     const int code_byte_idx = (tid >> 1) & 7;
     const int code_shift = ((tid & 1) * 4) + ((tid >> 4) * 2);
 
-    double acc = 0.0;
+    float acc = 0.0f;
     for (std::size_t cb = 0; cb < ncb; ++cb) {
         const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
         const uint8_t* c_row8 = codes_base + t * 64 + r * 8;
@@ -298,12 +294,12 @@ __device__ __forceinline__ double b2_row_dot_k(const float* __restrict__ xm,
         const uint8_t level = (c_row8[code_byte_idx] >> code_shift) & 3u;
         const int16_t w_int = d_b2_gv[rank][level];
 
-        double p = static_cast<double>(w_int) * static_cast<double>(xm[cb * 32 + tid]);
+        float p = static_cast<float>(w_int) * xm[cb * 32 + tid];
         for (int offset = 16; offset > 0; offset >>= 1) {
             p += __shfl_down(p, offset, 32);
         }
         if (tid == 0) {
-            acc += p * static_cast<double>(e8m0_decode_dev(mtile[11 + r]));
+            acc += p * e8m0_decode_dev(mtile[11 + r]);
         }
     }
     return acc;
@@ -320,11 +316,9 @@ __global__ void gate_up_swiglu_b2_kernel(const float* __restrict__ x, int M, int
 
     const int tid = threadIdx.x;
     const float* xm = x + static_cast<std::size_t>(m) * D;
-    const double g = b2_row_dot_k(xm, b2_w1, FF, D, f, tid);
-    const double u = b2_row_dot_k(xm, b2_w3, FF, D, f, tid);
+    float gf = b2_row_dot_k(xm, b2_w1, FF, D, f, tid);
+    float uf = b2_row_dot_k(xm, b2_w3, FF, D, f, tid);
     if (tid == 0) {
-        float gf = static_cast<float>(g);
-        float uf = static_cast<float>(u);
         if (swiglu_limit > 0.0f) {
             gf = fminf(gf, swiglu_limit);
             uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
@@ -344,10 +338,10 @@ __global__ void down_proj_b2_kernel(const float* __restrict__ hidden, int M, int
 
     const int tid = threadIdx.x;
     const float* hm = hidden + static_cast<std::size_t>(m) * FF;
-    const double acc = b2_row_dot_k(hm, b2_w2, D, FF, d, tid);
+    const float acc = b2_row_dot_k(hm, b2_w2, D, FF, d, tid);
     if (tid == 0) {
         const float rw = route_w ? route_w[m] : 1.0f;
-        out[static_cast<std::size_t>(m) * D + d] = static_cast<float>(acc) * rw;
+        out[static_cast<std::size_t>(m) * D + d] = acc * rw;
     }
 }
 

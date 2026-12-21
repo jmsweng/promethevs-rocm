@@ -3,7 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "gpu/backend.hpp"
 
@@ -95,11 +98,60 @@ public:
                      StreamKind stream = StreamKind::Lane0) override;
 
 private:
+    struct ScratchBuf {
+        void* ptr = nullptr;
+        std::size_t cap = 0;
+        void* ensure(std::size_t bytes);
+        void release();
+    };
+
+    struct StreamScratch {
+        std::mutex mu;
+        std::array<ScratchBuf, 10> bufs{};
+    };
+
+    struct DenseVramEntry {
+        void* d_wq = nullptr;
+        void* d_ws = nullptr;
+        std::size_t wq_bytes = 0;
+        std::size_t ws_bytes = 0;
+        uint64_t sig = 0;
+    };
+
+    struct B2VramEntry {
+        uint64_t key = 0;
+        void* d_mem = nullptr;
+        std::size_t s1 = 0;
+        std::size_t s2 = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    bool get_or_upload_dense(const uint8_t* w_q, std::size_t wq_bytes,
+                             const float* w_s, std::size_t ws_bytes,
+                             void* hip_stream,
+                             const uint8_t*& out_dq, const float*& out_ds);
+
+    bool get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
+                          std::size_t s1, std::size_t s2, void* hip_stream,
+                          const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3);
+
     int device_id_ = 0;
     std::string device_name_;
     std::string gcn_arch_;
     std::size_t total_vram_ = 0;
     std::array<void*, static_cast<std::size_t>(StreamKind::Count)> streams_{};
+    std::array<StreamScratch, static_cast<std::size_t>(StreamKind::Count)> scratch_{};
+
+    std::mutex dense_mu_;
+    std::unordered_map<const void*, DenseVramEntry> dense_cache_;
+    std::size_t dense_used_bytes_ = 0;
+    std::size_t dense_budget_bytes_ = 0;
+
+    std::mutex b2_mu_;
+    std::list<B2VramEntry> b2_lru_;
+    std::unordered_map<uint64_t, std::list<B2VramEntry>::iterator> b2_map_;
+    std::size_t b2_used_bytes_ = 0;
+    std::size_t b2_budget_bytes_ = 0;
 };
 
 }  // namespace promethevs::gpu

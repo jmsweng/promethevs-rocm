@@ -1383,82 +1383,112 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                 route_w.data(), route_idx.data(), stream);
 
         std::fill(sub_out.begin(), sub_out.end(), 0.0f);
-        std::vector<float> exp_out(static_cast<std::size_t>(D));
 
-        std::vector<uint8_t> rc1, rs1, rc2, rs2, rc3, rs3;
+        // Group (token, rank) assignments by expert ID so each unique expert is fetched and
+        // dispatched ONCE per layer during prefill (M_e tokens batched together) instead of
+        // redundantly per token!
+        struct TokAssign { int tok; int rank; float rw; };
+        std::unordered_map<int, std::vector<TokAssign>> exp_groups;
+        exp_groups.reserve(static_cast<std::size_t>(seqlen) * K_act);
         for (int t = 0; t < seqlen; ++t) {
-            const float* xt = norm_buf.data() + static_cast<std::size_t>(t) * D;
-            float* ot = sub_out.data() + static_cast<std::size_t>(t) * D;
             for (int k = 0; k < K_act; ++k) {
                 const int eid = route_idx[static_cast<std::size_t>(t) * K_act + k];
                 const float rw = route_w[static_cast<std::size_t>(t) * K_act + k];
                 if (mode == ExecMode::Cheap && rw < expert_skip_threshold_) {
                     continue;
                 }
+                exp_groups[eid].push_back(TokAssign{t, k, rw});
+            }
+        }
 
-                bool ran = false;
-                if (eid < static_cast<int>(lw.routed_b2.size())) {
-                    const auto& be = lw.routed_b2[static_cast<std::size_t>(eid)];
-                    if (mode == ExecMode::Cheap && be.attached) {
-                        backend_->expert_b2_swiglu(xt, 1, D, FF,
-                                                   be.w1.data(), be.w2.data(), be.w3.data(),
-                                                   &rw, cfg_.swiglu_limit, exp_out.data(), stream);
-                        ran = true;
-                    }
+        std::vector<uint8_t> rc1, rs1, rc2, rs2, rc3, rs3;
+        std::vector<float> batch_x;
+        std::vector<float> batch_rw;
+        std::vector<float> batch_out;
+        for (const auto& kv : exp_groups) {
+            const int eid = kv.first;
+            const auto& grp = kv.second;
+            const int M_e = static_cast<int>(grp.size());
+            batch_x.resize(static_cast<std::size_t>(M_e) * D);
+            batch_rw.resize(static_cast<std::size_t>(M_e));
+            batch_out.resize(static_cast<std::size_t>(M_e) * D);
+            int min_rank = K_act;
+            for (int i = 0; i < M_e; ++i) {
+                std::memcpy(batch_x.data() + static_cast<std::size_t>(i) * D,
+                            norm_buf.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D,
+                            static_cast<std::size_t>(D) * sizeof(float));
+                batch_rw[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].rw;
+                if (grp[static_cast<std::size_t>(i)].rank < min_rank) {
+                    min_rank = grp[static_cast<std::size_t>(i)].rank;
                 }
+            }
 
-                if (!ran && cache_ != nullptr) {
-                    auto acq = cache_->acquire(static_cast<uint16_t>(l),
-                                               static_cast<uint16_t>(eid),
-                                               k, mode == ExecMode::Cheap);
-                    if (acq.entry && acq.entry->data) {
-                        const uint8_t* base = acq.entry->data;
-                        if (mode == ExecMode::Cheap && acq.entry->is_b2) {
-                            backend_->expert_b2_swiglu(xt, 1, D, FF,
-                                                       base,
-                                                       base + b2_w1_bytes_,
-                                                       base + b2_w1_bytes_ + b2_w2_bytes_,
-                                                       &rw, cfg_.swiglu_limit, exp_out.data(), stream);
-                            ran = true;
-                        } else if (mode == ExecMode::Exact && acq.entry->is_b2 && plane_store_ &&
-                                   restore_fp4_from_plane(l, eid, base, rc1, rs1, rc2, rs2, rc3, rs3)) {
-                            backend_->expert_fp4_swiglu(xt, 1, D, FF,
-                                                        rc1.data(), rs1.data(),
-                                                        rc2.data(), rs2.data(),
-                                                        rc3.data(), rs3.data(),
-                                                        &rw, cfg_.swiglu_limit, exp_out.data(), stream);
-                            ran = true;
-                        }
-                        cache_->release(acq.entry);
-                    }
-                }
-
-                if (!ran && eid < static_cast<int>(lw.routed_fp4.size()) &&
-                    !lw.routed_fp4[static_cast<std::size_t>(eid)].empty()) {
-                    const auto& fe = lw.routed_fp4[static_cast<std::size_t>(eid)];
-                    backend_->expert_fp4_swiglu(xt, 1, D, FF,
-                                                fe.w1_c.data(), fe.w1_s.data(),
-                                                fe.w2_c.data(), fe.w2_s.data(),
-                                                fe.w3_c.data(), fe.w3_s.data(),
-                                                &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+            bool ran = false;
+            if (eid < static_cast<int>(lw.routed_b2.size())) {
+                const auto& be = lw.routed_b2[static_cast<std::size_t>(eid)];
+                if (mode == ExecMode::Cheap && be.attached) {
+                    backend_->expert_b2_swiglu(batch_x.data(), M_e, D, FF,
+                                               be.w1.data(), be.w2.data(), be.w3.data(),
+                                               batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
                     ran = true;
                 }
+            }
 
-                if (!ran) {
-                    const uint8_t *w1_c = nullptr, *w1_s = nullptr;
-                    const uint8_t *w2_c = nullptr, *w2_s = nullptr;
-                    const uint8_t *w3_c = nullptr, *w3_s = nullptr;
-                    if (resolve_fp4_expert_from_index(l, eid, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s)) {
-                        backend_->expert_fp4_swiglu(xt, 1, D, FF,
-                                                    w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
-                                                    &rw, cfg_.swiglu_limit, exp_out.data(), stream);
+            if (!ran && cache_ != nullptr) {
+                auto acq = cache_->acquire(static_cast<uint16_t>(l),
+                                           static_cast<uint16_t>(eid),
+                                           min_rank, mode == ExecMode::Cheap);
+                if (acq.entry && acq.entry->data) {
+                    const uint8_t* base = acq.entry->data;
+                    if (mode == ExecMode::Cheap && acq.entry->is_b2) {
+                        backend_->expert_b2_swiglu(batch_x.data(), M_e, D, FF,
+                                                   base,
+                                                   base + b2_w1_bytes_,
+                                                   base + b2_w1_bytes_ + b2_w2_bytes_,
+                                                   batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
+                        ran = true;
+                    } else if (mode == ExecMode::Exact && acq.entry->is_b2 && plane_store_ &&
+                               restore_fp4_from_plane(l, eid, base, rc1, rs1, rc2, rs2, rc3, rs3)) {
+                        backend_->expert_fp4_swiglu(batch_x.data(), M_e, D, FF,
+                                                    rc1.data(), rs1.data(),
+                                                    rc2.data(), rs2.data(),
+                                                    rc3.data(), rs3.data(),
+                                                    batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
                         ran = true;
                     }
+                    cache_->release(acq.entry);
                 }
+            }
 
-                if (ran) {
+            if (!ran && eid < static_cast<int>(lw.routed_fp4.size()) &&
+                !lw.routed_fp4[static_cast<std::size_t>(eid)].empty()) {
+                const auto& fe = lw.routed_fp4[static_cast<std::size_t>(eid)];
+                backend_->expert_fp4_swiglu(batch_x.data(), M_e, D, FF,
+                                            fe.w1_c.data(), fe.w1_s.data(),
+                                            fe.w2_c.data(), fe.w2_s.data(),
+                                            fe.w3_c.data(), fe.w3_s.data(),
+                                            batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
+                ran = true;
+            }
+
+            if (!ran) {
+                const uint8_t *w1_c = nullptr, *w1_s = nullptr;
+                const uint8_t *w2_c = nullptr, *w2_s = nullptr;
+                const uint8_t *w3_c = nullptr, *w3_s = nullptr;
+                if (resolve_fp4_expert_from_index(l, eid, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s)) {
+                    backend_->expert_fp4_swiglu(batch_x.data(), M_e, D, FF,
+                                                w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+                                                batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
+                    ran = true;
+                }
+            }
+
+            if (ran) {
+                for (int i = 0; i < M_e; ++i) {
+                    float* ot = sub_out.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D;
+                    const float* bi = batch_out.data() + static_cast<std::size_t>(i) * D;
                     for (int d = 0; d < D; ++d) {
-                        ot[d] += exp_out[static_cast<std::size_t>(d)];
+                        ot[d] += bi[d];
                     }
                 }
             }

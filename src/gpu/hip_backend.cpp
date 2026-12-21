@@ -2,8 +2,10 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include "formats/b2_format.hpp"
@@ -47,28 +49,44 @@ void launch_engram_fuse(float* h, const float* key, const float* value,
 
 namespace {
 
-template <typename T>
-struct DevBuf {
-    T* ptr = nullptr;
-    explicit DevBuf(std::size_t count) {
-        if (count > 0) {
-            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)));
-        }
-    }
-    ~DevBuf() {
-        if (ptr) {
-            (void)hipFree(ptr);
-        }
-    }
-    DevBuf(const DevBuf&) = delete;
-    DevBuf& operator=(const DevBuf&) = delete;
-};
-
 inline hipStream_t as_hip_stream(void* p) {
     return reinterpret_cast<hipStream_t>(p);
 }
 
+inline uint64_t quick_sig(const uint8_t* ptr, std::size_t nbytes) {
+    if (!ptr || nbytes == 0) return 0;
+    const std::size_t head = std::min<std::size_t>(nbytes, 64);
+    uint64_t h = hv41b2::hash64(ptr, head);
+    if (nbytes > 64) {
+        h ^= hv41b2::hash64(ptr + nbytes - 64, 64) * 0x9e3779b97f4a7c15ULL;
+    }
+    return h ^ static_cast<uint64_t>(nbytes);
+}
+
 }  // namespace
+
+void* HipBackend::ScratchBuf::ensure(std::size_t bytes) {
+    if (bytes == 0) return nullptr;
+    if (bytes > cap) {
+        if (ptr) {
+            (void)hipFree(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+        const std::size_t alloc_sz = (bytes + 4095u) & ~std::size_t(4095u);
+        HIP_CHECK(hipMalloc(&ptr, alloc_sz));
+        cap = alloc_sz;
+    }
+    return ptr;
+}
+
+void HipBackend::ScratchBuf::release() {
+    if (ptr) {
+        (void)hipFree(ptr);
+        ptr = nullptr;
+        cap = 0;
+    }
+}
 
 HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     HIP_CHECK(hipSetDevice(device_id_));
@@ -90,14 +108,147 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     }
 
     hip_kernels::upload_b2_gv_lut(&hv41b2::g_subsets.gv[0][0], sizeof(hv41b2::g_subsets.gv));
+
+    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 4 GiB headroom).
+    const std::size_t free_b = free_vram_bytes();
+    const std::size_t headroom = std::size_t(4) * 1024 * 1024 * 1024;
+    if (free_b > headroom + std::size_t(2) * 1024 * 1024 * 1024) {
+        const std::size_t usable = free_b - headroom;
+        dense_budget_bytes_ = std::min<std::size_t>(std::size_t(10) * 1024 * 1024 * 1024, usable / 2);
+        b2_budget_bytes_ = (usable > dense_budget_bytes_) ? (usable - dense_budget_bytes_) : 0;
+    } else {
+        dense_budget_bytes_ = free_b / 3;
+        b2_budget_bytes_ = free_b / 3;
+    }
 }
 
 HipBackend::~HipBackend() {
+    for (auto& sc : scratch_) {
+        for (auto& b : sc.bufs) b.release();
+    }
+    for (auto& kv : dense_cache_) {
+        if (kv.second.d_wq) (void)hipFree(kv.second.d_wq);
+        if (kv.second.d_ws) (void)hipFree(kv.second.d_ws);
+    }
+    dense_cache_.clear();
+    for (auto& e : b2_lru_) {
+        if (e.d_mem) (void)hipFree(e.d_mem);
+    }
+    b2_lru_.clear();
+    b2_map_.clear();
+
     for (void* s : streams_) {
         if (s) {
             (void)hipStreamDestroy(as_hip_stream(s));
         }
     }
+}
+
+bool HipBackend::get_or_upload_dense(const uint8_t* w_q, std::size_t wq_bytes,
+                                     const float* w_s, std::size_t ws_bytes,
+                                     void* hip_stream,
+                                     const uint8_t*& out_dq, const float*& out_ds) {
+    // Only persist weights >= 1 MiB (all real model layers; avoids caching small test buffers).
+    if (wq_bytes < std::size_t(1024) * 1024 || dense_budget_bytes_ == 0) {
+        return false;
+    }
+    const uint64_t sig = quick_sig(w_q, wq_bytes);
+    const std::size_t need = wq_bytes + ws_bytes;
+
+    std::lock_guard<std::mutex> lk(dense_mu_);
+    auto it = dense_cache_.find(w_q);
+    if (it != dense_cache_.end()) {
+        if (it->second.wq_bytes == wq_bytes && it->second.ws_bytes == ws_bytes &&
+            it->second.sig == sig) {
+            out_dq = static_cast<const uint8_t*>(it->second.d_wq);
+            out_ds = static_cast<const float*>(it->second.d_ws);
+            return true;
+        }
+        // Buffer address reused with different data: replace.
+        if (it->second.d_wq) (void)hipFree(it->second.d_wq);
+        if (it->second.d_ws) (void)hipFree(it->second.d_ws);
+        dense_used_bytes_ -= (it->second.wq_bytes + it->second.ws_bytes);
+        dense_cache_.erase(it);
+    }
+
+    if (dense_used_bytes_ + need > dense_budget_bytes_) {
+        return false;
+    }
+
+    void* d_wq = nullptr;
+    void* d_ws = nullptr;
+    if (hipMalloc(&d_wq, wq_bytes) != hipSuccess) return false;
+    if (hipMalloc(&d_ws, ws_bytes) != hipSuccess) {
+        (void)hipFree(d_wq);
+        return false;
+    }
+    const hipStream_t st = as_hip_stream(hip_stream);
+    HIP_CHECK(hipMemcpyAsync(d_wq, w_q, wq_bytes, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_ws, w_s, ws_bytes, hipMemcpyHostToDevice, st));
+
+    dense_cache_.emplace(w_q, DenseVramEntry{d_wq, d_ws, wq_bytes, ws_bytes, sig});
+    dense_used_bytes_ += need;
+    out_dq = static_cast<const uint8_t*>(d_wq);
+    out_ds = static_cast<const float*>(d_ws);
+    return true;
+}
+
+bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
+                                  std::size_t s1, std::size_t s2, void* hip_stream,
+                                  const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3) {
+    const std::size_t total = s1 + s2 + s1;
+    if (total < std::size_t(1024) * 1024 || total > b2_budget_bytes_) {
+        return false;
+    }
+    if (s1 < hv41b2::TRAILER_BYTES) return false;
+
+    // Content-addressed key from b2_w1 trailer payload_hash (1 ns read).
+    hv41b2::Trailer tr{};
+    std::memcpy(&tr, b2_w1 + s1 - hv41b2::TRAILER_BYTES, sizeof(tr));
+    if (std::memcmp(tr.magic, hv41b2::MAGIC, 8) != 0) return false;
+    const uint64_t key = tr.payload_hash ^ (static_cast<uint64_t>(tr.layer) << 48) ^
+                         (static_cast<uint64_t>(tr.expert) << 32);
+
+    std::lock_guard<std::mutex> lk(b2_mu_);
+    auto it = b2_map_.find(key);
+    if (it != b2_map_.end() && it->second->s1 == s1 && it->second->s2 == s2) {
+        b2_lru_.splice(b2_lru_.begin(), b2_lru_, it->second);
+        const auto* base = static_cast<const uint8_t*>(it->second->d_mem);
+        out_dw1 = base;
+        out_dw2 = base + s1;
+        out_dw3 = base + s1 + s2;
+        return true;
+    }
+
+    while (b2_used_bytes_ + total > b2_budget_bytes_ && !b2_lru_.empty()) {
+        auto& victim = b2_lru_.back();
+        if (victim.d_mem) (void)hipFree(victim.d_mem);
+        b2_used_bytes_ -= victim.total_bytes;
+        b2_map_.erase(victim.key);
+        b2_lru_.pop_back();
+    }
+
+    void* d_mem = nullptr;
+    if (hipMalloc(&d_mem, total) != hipSuccess) return false;
+    auto* base = static_cast<uint8_t*>(d_mem);
+    const hipStream_t st = as_hip_stream(hip_stream);
+    if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+        // Contiguous expert record: single DMA transfer!
+        HIP_CHECK(hipMemcpyAsync(base, b2_w1, total, hipMemcpyHostToDevice, st));
+    } else {
+        HIP_CHECK(hipMemcpyAsync(base, b2_w1, s1, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(base + s1, b2_w2, s2, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(base + s1 + s2, b2_w3, s1, hipMemcpyHostToDevice, st));
+    }
+
+    b2_lru_.push_front(B2VramEntry{key, d_mem, s1, s2, total});
+    b2_map_[key] = b2_lru_.begin();
+    b2_used_bytes_ += total;
+
+    out_dw1 = base;
+    out_dw2 = base + s1;
+    out_dw3 = base + s1 + s2;
+    return true;
 }
 
 std::size_t HipBackend::free_vram_bytes() const {
@@ -143,48 +294,64 @@ void HipBackend::sync_all() {
 }
 
 void HipBackend::act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(StreamKind::Lane0)]);
+    const std::size_t si = static_cast<std::size_t>(StreamKind::Lane0);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t n_elem = static_cast<std::size_t>(M) * K;
     const std::size_t n_blk = static_cast<std::size_t>(M) * (K / 32);
-    DevBuf<float> d_x(n_elem);
-    DevBuf<uint8_t> d_q(n_elem);
-    DevBuf<float> d_s(n_blk);
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, n_elem * sizeof(float), hipMemcpyHostToDevice, st));
-    hip_kernels::launch_act_quant_fp8(d_x.ptr, M, K, d_q.ptr, d_s.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(q_out, d_q.ptr, n_elem * sizeof(uint8_t), hipMemcpyDeviceToHost, st));
-    HIP_CHECK(hipMemcpyAsync(s_out, d_s.ptr, n_blk * sizeof(float), hipMemcpyDeviceToHost, st));
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(n_elem * sizeof(float)));
+    auto* d_q = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(n_elem));
+    auto* d_s = static_cast<float*>(scratch_[si].bufs[2].ensure(n_blk * sizeof(float)));
+    HIP_CHECK(hipMemcpyAsync(d_x, x, n_elem * sizeof(float), hipMemcpyHostToDevice, st));
+    hip_kernels::launch_act_quant_fp8(d_x, M, K, d_q, d_s, st);
+    HIP_CHECK(hipMemcpyAsync(q_out, d_q, n_elem, hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(s_out, d_s, n_blk * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(StreamKind::Lane0)]);
+    const std::size_t si = static_cast<std::size_t>(StreamKind::Lane0);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t n_elem = static_cast<std::size_t>(M) * K;
-    DevBuf<float> d_x(n_elem);
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, n_elem * sizeof(float), hipMemcpyHostToDevice, st));
-    hip_kernels::launch_fp4_act_quant_inplace(d_x.ptr, M, K, block_size, e4m3_scale, st);
-    HIP_CHECK(hipMemcpyAsync(x, d_x.ptr, n_elem * sizeof(float), hipMemcpyDeviceToHost, st));
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(n_elem * sizeof(float)));
+    HIP_CHECK(hipMemcpyAsync(d_x, x, n_elem * sizeof(float), hipMemcpyHostToDevice, st));
+    hip_kernels::launch_fp4_act_quant_inplace(d_x, M, K, block_size, e4m3_scale, st);
+    HIP_CHECK(hipMemcpyAsync(x, d_x, n_elem * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::linear_fp8(const uint8_t* a_q, const float* a_s,
                             const uint8_t* w_q, const float* w_s,
                             int M, int N, int K, float* out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t kb = static_cast<std::size_t>(K) / 32;
     const std::size_t nb = (static_cast<std::size_t>(N) + 31) / 32;
-    DevBuf<uint8_t> d_aq(static_cast<std::size_t>(M) * K);
-    DevBuf<float> d_as(static_cast<std::size_t>(M) * kb);
-    DevBuf<uint8_t> d_wq(static_cast<std::size_t>(N) * K);
-    DevBuf<float> d_ws(nb * kb);
-    DevBuf<float> d_out(static_cast<std::size_t>(M) * N);
+    const std::size_t wq_bytes = static_cast<std::size_t>(N) * K;
+    const std::size_t ws_bytes = nb * kb * sizeof(float);
 
-    HIP_CHECK(hipMemcpyAsync(d_aq.ptr, a_q, static_cast<std::size_t>(M) * K, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_as.ptr, a_s, static_cast<std::size_t>(M) * kb * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_wq.ptr, w_q, static_cast<std::size_t>(N) * K, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_ws.ptr, w_s, nb * kb * sizeof(float), hipMemcpyHostToDevice, st));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * K));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(M) * kb * sizeof(float)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(M) * N * sizeof(float)));
 
-    hip_kernels::launch_linear_fp8(d_aq.ptr, d_as.ptr, d_wq.ptr, d_ws.ptr, M, N, K, d_out.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, static_cast<std::size_t>(M) * N * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(d_aq, a_q, static_cast<std::size_t>(M) * K, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_as, a_s, static_cast<std::size_t>(M) * kb * sizeof(float), hipMemcpyHostToDevice, st));
+
+    const uint8_t* d_wq = nullptr;
+    const float* d_ws = nullptr;
+    if (!get_or_upload_dense(w_q, wq_bytes, w_s, ws_bytes, streams_[si], d_wq, d_ws)) {
+        auto* tmp_wq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(wq_bytes));
+        auto* tmp_ws = static_cast<float*>(scratch_[si].bufs[4].ensure(ws_bytes));
+        HIP_CHECK(hipMemcpyAsync(tmp_wq, w_q, wq_bytes, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(tmp_ws, w_s, ws_bytes, hipMemcpyHostToDevice, st));
+        d_wq = tmp_wq;
+        d_ws = tmp_ws;
+    }
+
+    hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
+    HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * N * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
@@ -195,26 +362,38 @@ bool HipBackend::linear_fp8_wmma(const uint8_t* a_q, const float* a_s,
         linear_fp8(a_q, a_s, w_q, w_s, M, N, K, out, stream);
         return false;
     }
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t kb = static_cast<std::size_t>(K) / 32;
     const std::size_t nb = (static_cast<std::size_t>(N) + 31) / 32;
-    DevBuf<uint8_t> d_aq(static_cast<std::size_t>(M) * K);
-    DevBuf<float> d_as(static_cast<std::size_t>(M) * kb);
-    DevBuf<uint8_t> d_wq(static_cast<std::size_t>(N) * K);
-    DevBuf<float> d_ws(nb * kb);
-    DevBuf<float> d_out(static_cast<std::size_t>(M) * N);
+    const std::size_t wq_bytes = static_cast<std::size_t>(N) * K;
+    const std::size_t ws_bytes = nb * kb * sizeof(float);
 
-    HIP_CHECK(hipMemcpyAsync(d_aq.ptr, a_q, static_cast<std::size_t>(M) * K, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_as.ptr, a_s, static_cast<std::size_t>(M) * kb * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_wq.ptr, w_q, static_cast<std::size_t>(N) * K, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_ws.ptr, w_s, nb * kb * sizeof(float), hipMemcpyHostToDevice, st));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * K));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(M) * kb * sizeof(float)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(M) * N * sizeof(float)));
+
+    HIP_CHECK(hipMemcpyAsync(d_aq, a_q, static_cast<std::size_t>(M) * K, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_as, a_s, static_cast<std::size_t>(M) * kb * sizeof(float), hipMemcpyHostToDevice, st));
+
+    const uint8_t* d_wq = nullptr;
+    const float* d_ws = nullptr;
+    if (!get_or_upload_dense(w_q, wq_bytes, w_s, ws_bytes, streams_[si], d_wq, d_ws)) {
+        auto* tmp_wq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(wq_bytes));
+        auto* tmp_ws = static_cast<float*>(scratch_[si].bufs[4].ensure(ws_bytes));
+        HIP_CHECK(hipMemcpyAsync(tmp_wq, w_q, wq_bytes, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(tmp_ws, w_s, ws_bytes, hipMemcpyHostToDevice, st));
+        d_wq = tmp_wq;
+        d_ws = tmp_ws;
+    }
 
     const bool used_wmma = hip_kernels::launch_linear_fp8_wmma(
-        d_aq.ptr, d_as.ptr, d_wq.ptr, d_ws.ptr, M, N, K, d_out.ptr, st);
+        d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
     if (!used_wmma) {
-        hip_kernels::launch_linear_fp8(d_aq.ptr, d_as.ptr, d_wq.ptr, d_ws.ptr, M, N, K, d_out.ptr, st);
+        hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
     }
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, static_cast<std::size_t>(M) * N * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * N * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
     return used_wmma;
 }
@@ -225,33 +404,41 @@ void HipBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                    const uint8_t* w3_c, const uint8_t* w3_s,
                                    const float* route_w, float swiglu_limit,
                                    float* out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
-    DevBuf<float> d_x(static_cast<std::size_t>(M) * D);
-    DevBuf<uint8_t> d_w1c(static_cast<std::size_t>(FF) * (D / 2));
-    DevBuf<uint8_t> d_w1s(static_cast<std::size_t>(FF) * (D / 32));
-    DevBuf<uint8_t> d_w2c(static_cast<std::size_t>(D) * (FF / 2));
-    DevBuf<uint8_t> d_w2s(static_cast<std::size_t>(D) * (FF / 32));
-    DevBuf<uint8_t> d_w3c(static_cast<std::size_t>(FF) * (D / 2));
-    DevBuf<uint8_t> d_w3s(static_cast<std::size_t>(FF) * (D / 32));
-    DevBuf<float> d_rw(route_w ? static_cast<std::size_t>(M) : 0);
-    DevBuf<float> d_hidden(static_cast<std::size_t>(M) * FF);
-    DevBuf<float> d_out(static_cast<std::size_t>(M) * D);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
 
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w1c.ptr, w1_c, static_cast<std::size_t>(FF) * (D / 2), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w1s.ptr, w1_s, static_cast<std::size_t>(FF) * (D / 32), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w2c.ptr, w2_c, static_cast<std::size_t>(D) * (FF / 2), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w2s.ptr, w2_s, static_cast<std::size_t>(D) * (FF / 32), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w3c.ptr, w3_c, static_cast<std::size_t>(FF) * (D / 2), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w3s.ptr, w3_s, static_cast<std::size_t>(FF) * (D / 32), hipMemcpyHostToDevice, st));
+    const std::size_t w1c_b = static_cast<std::size_t>(FF) * (D / 2);
+    const std::size_t w1s_b = static_cast<std::size_t>(FF) * (D / 32);
+    const std::size_t w2c_b = static_cast<std::size_t>(D) * (FF / 2);
+    const std::size_t w2s_b = static_cast<std::size_t>(D) * (FF / 32);
+
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
+    auto* d_w1c = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(w1c_b));
+    auto* d_w1s = static_cast<uint8_t*>(scratch_[si].bufs[2].ensure(w1s_b));
+    auto* d_w2c = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(w2c_b));
+    auto* d_w2s = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(w2s_b));
+    auto* d_w3c = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(w1c_b));
+    auto* d_w3s = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(w1s_b));
+    auto* d_rw = route_w ? static_cast<float*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(M) * sizeof(float))) : nullptr;
+    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[8].ensure(static_cast<std::size_t>(M) * FF * sizeof(float)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[9].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
+
+    HIP_CHECK(hipMemcpyAsync(d_x, x, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w1c, w1_c, w1c_b, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w1s, w1_s, w1s_b, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w2c, w2_c, w2c_b, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w2s, w2_s, w2s_b, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w3c, w3_c, w1c_b, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_w3s, w3_s, w1s_b, hipMemcpyHostToDevice, st));
     if (route_w) {
-        HIP_CHECK(hipMemcpyAsync(d_rw.ptr, route_w, static_cast<std::size_t>(M) * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_rw, route_w, static_cast<std::size_t>(M) * sizeof(float), hipMemcpyHostToDevice, st));
     }
 
-    hip_kernels::launch_expert_fp4_swiglu(d_x.ptr, M, D, FF, d_w1c.ptr, d_w1s.ptr,
-                                          d_w2c.ptr, d_w2s.ptr, d_w3c.ptr, d_w3s.ptr,
-                                          d_rw.ptr, swiglu_limit, d_hidden.ptr, d_out.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_expert_fp4_swiglu(d_x, M, D, FF, d_w1c, d_w1s,
+                                          d_w2c, d_w2s, d_w3c, d_w3s,
+                                          d_rw, swiglu_limit, d_hidden, d_out, st);
+    HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
@@ -259,157 +446,180 @@ void HipBackend::expert_b2_swiglu(const float* x, int M, int D, int FF,
                                   const uint8_t* b2_w1, const uint8_t* b2_w2,
                                   const uint8_t* b2_w3, const float* route_w,
                                   float swiglu_limit, float* out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t s1 = hv41b2::section_bytes(static_cast<uint32_t>(FF), static_cast<uint32_t>(D));
     const std::size_t s2 = hv41b2::section_bytes(static_cast<uint32_t>(D), static_cast<uint32_t>(FF));
 
-    DevBuf<float> d_x(static_cast<std::size_t>(M) * D);
-    DevBuf<uint8_t> d_w1(s1);
-    DevBuf<uint8_t> d_w2(s2);
-    DevBuf<uint8_t> d_w3(s1);
-    DevBuf<float> d_rw(route_w ? static_cast<std::size_t>(M) : 0);
-    DevBuf<float> d_hidden(static_cast<std::size_t>(M) * FF);
-    DevBuf<float> d_out(static_cast<std::size_t>(M) * D);
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
+    auto* d_rw = route_w ? static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(M) * sizeof(float))) : nullptr;
+    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(M) * FF * sizeof(float)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[3].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
 
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w1.ptr, b2_w1, s1, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w2.ptr, b2_w2, s2, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w3.ptr, b2_w3, s1, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_x, x, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyHostToDevice, st));
     if (route_w) {
-        HIP_CHECK(hipMemcpyAsync(d_rw.ptr, route_w, static_cast<std::size_t>(M) * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_rw, route_w, static_cast<std::size_t>(M) * sizeof(float), hipMemcpyHostToDevice, st));
     }
 
-    hip_kernels::launch_expert_b2_swiglu(d_x.ptr, M, D, FF, d_w1.ptr, d_w2.ptr, d_w3.ptr,
-                                         d_rw.ptr, swiglu_limit, d_hidden.ptr, d_out.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyDeviceToHost, st));
+    const uint8_t* d_w1 = nullptr;
+    const uint8_t* d_w2 = nullptr;
+    const uint8_t* d_w3 = nullptr;
+    if (!get_or_upload_b2(b2_w1, b2_w2, b2_w3, s1, s2, streams_[si], d_w1, d_w2, d_w3)) {
+        auto* t1 = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(s1));
+        auto* t2 = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(s2));
+        auto* t3 = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(s1));
+        HIP_CHECK(hipMemcpyAsync(t1, b2_w1, s1, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t2, b2_w2, s2, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t3, b2_w3, s1, hipMemcpyHostToDevice, st));
+        d_w1 = t1;
+        d_w2 = t2;
+        d_w3 = t3;
+    }
+
+    hip_kernels::launch_expert_b2_swiglu(d_x, M, D, FF, d_w1, d_w2, d_w3,
+                                         d_rw, swiglu_limit, d_hidden, d_out, st);
+    HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_sink,
                              const int32_t* topk_idxs, int B, int M, int H, int D, int S, int topk,
                              float softmax_scale, float* out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t q_sz = static_cast<std::size_t>(B) * M * H * D;
     const std::size_t kv_sz = static_cast<std::size_t>(B) * S * D;
     const std::size_t idx_sz = static_cast<std::size_t>(B) * M * topk;
 
-    DevBuf<float> d_q(q_sz);
-    DevBuf<float> d_kv(kv_sz);
-    DevBuf<float> d_sink(attn_sink ? static_cast<std::size_t>(H) : 0);
-    DevBuf<int32_t> d_idx(idx_sz);
-    DevBuf<float> d_out(q_sz);
+    auto* d_q = static_cast<float*>(scratch_[si].bufs[0].ensure(q_sz * sizeof(float)));
+    auto* d_kv = static_cast<float*>(scratch_[si].bufs[1].ensure(kv_sz * sizeof(float)));
+    auto* d_sink = attn_sink ? static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(H) * sizeof(float))) : nullptr;
+    auto* d_idx = static_cast<int32_t*>(scratch_[si].bufs[3].ensure(idx_sz * sizeof(int32_t)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[4].ensure(q_sz * sizeof(float)));
 
-    HIP_CHECK(hipMemcpyAsync(d_q.ptr, q, q_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_kv.ptr, kv, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_q, q, q_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_kv, kv, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
     if (attn_sink) {
-        HIP_CHECK(hipMemcpyAsync(d_sink.ptr, attn_sink, static_cast<std::size_t>(H) * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_sink, attn_sink, static_cast<std::size_t>(H) * sizeof(float), hipMemcpyHostToDevice, st));
     }
-    HIP_CHECK(hipMemcpyAsync(d_idx.ptr, topk_idxs, idx_sz * sizeof(int32_t), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_idx, topk_idxs, idx_sz * sizeof(int32_t), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_sparse_attn(d_q.ptr, d_kv.ptr, d_sink.ptr, d_idx.ptr,
-                                    B, M, H, D, S, topk, softmax_scale, d_out.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, q_sz * sizeof(float), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_sparse_attn(d_q, d_kv, d_sink, d_idx,
+                                    B, M, H, D, S, topk, softmax_scale, d_out, st);
+    HIP_CHECK(hipMemcpyAsync(out, d_out, q_sz * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::hc_split_sinkhorn(const float* mixes, const float* hc_scale, const float* hc_base,
                                    int N_tok, int hc_mult, int iters, float eps,
                                    float* pre_out, float* post_out, float* comb_out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const int comb_sz = hc_mult * hc_mult;
     const int stride = 2 * hc_mult + comb_sz;
 
-    DevBuf<float> d_mix(static_cast<std::size_t>(N_tok) * stride);
-    DevBuf<float> d_scale(hc_scale ? 3 : 0);
-    DevBuf<float> d_base(hc_base ? static_cast<std::size_t>(stride) : 0);
-    DevBuf<float> d_pre(static_cast<std::size_t>(N_tok) * hc_mult);
-    DevBuf<float> d_post(static_cast<std::size_t>(N_tok) * hc_mult);
-    DevBuf<float> d_comb(static_cast<std::size_t>(N_tok) * comb_sz);
+    auto* d_mix = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(N_tok) * stride * sizeof(float)));
+    auto* d_scale = hc_scale ? static_cast<float*>(scratch_[si].bufs[1].ensure(3 * sizeof(float))) : nullptr;
+    auto* d_base = hc_base ? static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(stride) * sizeof(float))) : nullptr;
+    auto* d_pre = static_cast<float*>(scratch_[si].bufs[3].ensure(static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float)));
+    auto* d_post = static_cast<float*>(scratch_[si].bufs[4].ensure(static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float)));
+    auto* d_comb = static_cast<float*>(scratch_[si].bufs[5].ensure(static_cast<std::size_t>(N_tok) * comb_sz * sizeof(float)));
 
-    HIP_CHECK(hipMemcpyAsync(d_mix.ptr, mixes, static_cast<std::size_t>(N_tok) * stride * sizeof(float), hipMemcpyHostToDevice, st));
-    if (hc_scale) HIP_CHECK(hipMemcpyAsync(d_scale.ptr, hc_scale, 3 * sizeof(float), hipMemcpyHostToDevice, st));
-    if (hc_base) HIP_CHECK(hipMemcpyAsync(d_base.ptr, hc_base, static_cast<std::size_t>(stride) * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_mix, mixes, static_cast<std::size_t>(N_tok) * stride * sizeof(float), hipMemcpyHostToDevice, st));
+    if (hc_scale) HIP_CHECK(hipMemcpyAsync(d_scale, hc_scale, 3 * sizeof(float), hipMemcpyHostToDevice, st));
+    if (hc_base) HIP_CHECK(hipMemcpyAsync(d_base, hc_base, static_cast<std::size_t>(stride) * sizeof(float), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_hc_split_sinkhorn(d_mix.ptr, d_scale.ptr, d_base.ptr, N_tok, hc_mult, iters, eps,
-                                          d_pre.ptr, d_post.ptr, d_comb.ptr, st);
+    hip_kernels::launch_hc_split_sinkhorn(d_mix, d_scale, d_base, N_tok, hc_mult, iters, eps,
+                                          d_pre, d_post, d_comb, st);
 
-    HIP_CHECK(hipMemcpyAsync(pre_out, d_pre.ptr, static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float), hipMemcpyDeviceToHost, st));
-    HIP_CHECK(hipMemcpyAsync(post_out, d_post.ptr, static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float), hipMemcpyDeviceToHost, st));
-    HIP_CHECK(hipMemcpyAsync(comb_out, d_comb.ptr, static_cast<std::size_t>(N_tok) * comb_sz * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(pre_out, d_pre, static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(post_out, d_post, static_cast<std::size_t>(N_tok) * hc_mult * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(comb_out, d_comb, static_cast<std::size_t>(N_tok) * comb_sz * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::rmsnorm(const float* x, const float* w, int M, int D, float eps, float* out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t sz = static_cast<std::size_t>(M) * D;
-    DevBuf<float> d_x(sz);
-    DevBuf<float> d_w(w ? static_cast<std::size_t>(D) : 0);
-    DevBuf<float> d_out(sz);
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(sz * sizeof(float)));
+    auto* d_w = w ? static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(D) * sizeof(float))) : nullptr;
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[2].ensure(sz * sizeof(float)));
 
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, sz * sizeof(float), hipMemcpyHostToDevice, st));
-    if (w) HIP_CHECK(hipMemcpyAsync(d_w.ptr, w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_x, x, sz * sizeof(float), hipMemcpyHostToDevice, st));
+    if (w) HIP_CHECK(hipMemcpyAsync(d_w, w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_rmsnorm(d_x.ptr, d_w.ptr, M, D, eps, d_out.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out.ptr, sz * sizeof(float), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_rmsnorm(d_x, d_w, M, D, eps, d_out, st);
+    HIP_CHECK(hipMemcpyAsync(out, d_out, sz * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::yarn_rope(float* x, const float* freqs_cos, const float* freqs_sin,
                            int B, int S, int H, int rd, int stride_d, bool inverse, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t x_sz = static_cast<std::size_t>(B) * S * H * stride_d;
     const std::size_t f_sz = static_cast<std::size_t>(S) * (rd / 2);
-    DevBuf<float> d_x(x_sz);
-    DevBuf<float> d_cos(f_sz);
-    DevBuf<float> d_sin(f_sz);
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(x_sz * sizeof(float)));
+    auto* d_cos = static_cast<float*>(scratch_[si].bufs[1].ensure(f_sz * sizeof(float)));
+    auto* d_sin = static_cast<float*>(scratch_[si].bufs[2].ensure(f_sz * sizeof(float)));
 
-    HIP_CHECK(hipMemcpyAsync(d_x.ptr, x, x_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_cos.ptr, freqs_cos, f_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_sin.ptr, freqs_sin, f_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_x, x, x_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_cos, freqs_cos, f_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_sin, freqs_sin, f_sz * sizeof(float), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_yarn_rope(d_x.ptr, d_cos.ptr, d_sin.ptr, B, S, H, rd, stride_d, inverse, st);
-    HIP_CHECK(hipMemcpyAsync(x, d_x.ptr, x_sz * sizeof(float), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_yarn_rope(d_x, d_cos, d_sin, B, S, H, rd, stride_d, inverse, st);
+    HIP_CHECK(hipMemcpyAsync(x, d_x, x_sz * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::moe_gate_topk(const float* logits, const float* bias, int M, int E, int topk,
                                float route_scale, float* weights_out, int32_t* idx_out, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
-    DevBuf<float> d_logits(static_cast<std::size_t>(M) * E);
-    DevBuf<float> d_bias(bias ? static_cast<std::size_t>(E) : 0);
-    DevBuf<float> d_w(static_cast<std::size_t>(M) * topk);
-    DevBuf<int32_t> d_idx(static_cast<std::size_t>(M) * topk);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+    auto* d_logits = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * E * sizeof(float)));
+    auto* d_bias = bias ? static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(E) * sizeof(float))) : nullptr;
+    auto* d_w = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(M) * topk * sizeof(float)));
+    auto* d_idx = static_cast<int32_t*>(scratch_[si].bufs[3].ensure(static_cast<std::size_t>(M) * topk * sizeof(int32_t)));
 
-    HIP_CHECK(hipMemcpyAsync(d_logits.ptr, logits, static_cast<std::size_t>(M) * E * sizeof(float), hipMemcpyHostToDevice, st));
-    if (bias) HIP_CHECK(hipMemcpyAsync(d_bias.ptr, bias, static_cast<std::size_t>(E) * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_logits, logits, static_cast<std::size_t>(M) * E * sizeof(float), hipMemcpyHostToDevice, st));
+    if (bias) HIP_CHECK(hipMemcpyAsync(d_bias, bias, static_cast<std::size_t>(E) * sizeof(float), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_moe_gate_topk(d_logits.ptr, d_bias.ptr, M, E, topk, route_scale, d_w.ptr, d_idx.ptr, st);
-    HIP_CHECK(hipMemcpyAsync(weights_out, d_w.ptr, static_cast<std::size_t>(M) * topk * sizeof(float), hipMemcpyDeviceToHost, st));
-    HIP_CHECK(hipMemcpyAsync(idx_out, d_idx.ptr, static_cast<std::size_t>(M) * topk * sizeof(int32_t), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_moe_gate_topk(d_logits, d_bias, M, E, topk, route_scale, d_w, d_idx, st);
+    HIP_CHECK(hipMemcpyAsync(weights_out, d_w, static_cast<std::size_t>(M) * topk * sizeof(float), hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipMemcpyAsync(idx_out, d_idx, static_cast<std::size_t>(M) * topk * sizeof(int32_t), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
 void HipBackend::engram_fuse(float* h, const float* key, const float* value,
                              const float* q_w, const float* k_w,
                              int N_tok, int hc_mult, int D, float eps, StreamKind stream) {
-    const hipStream_t st = as_hip_stream(streams_[static_cast<std::size_t>(stream)]);
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
     const std::size_t h_sz = static_cast<std::size_t>(N_tok) * hc_mult * D;
     const std::size_t kv_sz = static_cast<std::size_t>(N_tok) * D;
 
-    DevBuf<float> d_h(h_sz);
-    DevBuf<float> d_k(kv_sz);
-    DevBuf<float> d_v(kv_sz);
-    DevBuf<float> d_qw(q_w ? static_cast<std::size_t>(D) : 0);
-    DevBuf<float> d_kw(k_w ? static_cast<std::size_t>(D) : 0);
+    auto* d_h = static_cast<float*>(scratch_[si].bufs[0].ensure(h_sz * sizeof(float)));
+    auto* d_k = static_cast<float*>(scratch_[si].bufs[1].ensure(kv_sz * sizeof(float)));
+    auto* d_v = static_cast<float*>(scratch_[si].bufs[2].ensure(kv_sz * sizeof(float)));
+    auto* d_qw = q_w ? static_cast<float*>(scratch_[si].bufs[3].ensure(static_cast<std::size_t>(D) * sizeof(float))) : nullptr;
+    auto* d_kw = k_w ? static_cast<float*>(scratch_[si].bufs[4].ensure(static_cast<std::size_t>(D) * sizeof(float))) : nullptr;
 
-    HIP_CHECK(hipMemcpyAsync(d_h.ptr, h, h_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_k.ptr, key, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_v.ptr, value, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
-    if (q_w) HIP_CHECK(hipMemcpyAsync(d_qw.ptr, q_w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
-    if (k_w) HIP_CHECK(hipMemcpyAsync(d_kw.ptr, k_w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_h, h, h_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_k, key, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_v, value, kv_sz * sizeof(float), hipMemcpyHostToDevice, st));
+    if (q_w) HIP_CHECK(hipMemcpyAsync(d_qw, q_w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
+    if (k_w) HIP_CHECK(hipMemcpyAsync(d_kw, k_w, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
 
-    hip_kernels::launch_engram_fuse(d_h.ptr, d_k.ptr, d_v.ptr, d_qw.ptr, d_kw.ptr, N_tok, hc_mult, D, eps, st);
-    HIP_CHECK(hipMemcpyAsync(h, d_h.ptr, h_sz * sizeof(float), hipMemcpyDeviceToHost, st));
+    hip_kernels::launch_engram_fuse(d_h, d_k, d_v, d_qw, d_kw, N_tok, hc_mult, D, eps, st);
+    HIP_CHECK(hipMemcpyAsync(h, d_h, h_sz * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }
 
