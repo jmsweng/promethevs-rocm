@@ -859,68 +859,6 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
 void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_sink,
                              const int32_t* topk_idxs, int B, int M, int H, int D, int S, int topk,
                              float softmax_scale, float* out, StreamKind stream) {
-    // Fast OpenMP CPU path for small decode steps (avoids 256 KB H2D + sync + uncoalesced GPU dot).
-    if (B == 1 && M <= 4 && topk <= 512 && D <= 512) {
-        auto bf16_r = [](float v) -> float {
-            if (std::isnan(v)) return v;
-            uint32_t u = std::bit_cast<uint32_t>(v);
-            u += 0x7FFFu + ((u >> 16) & 1u);
-            u &= 0xFFFF0000u;
-            return std::bit_cast<float>(u);
-        };
-        for (int m = 0; m < M; ++m) {
-            const int32_t* idx_m = topk_idxs + static_cast<std::size_t>(m) * topk;
-#pragma omp parallel for schedule(static) if (H >= 16)
-            for (int h = 0; h < H; ++h) {
-                const float* q_mh = q + (static_cast<std::size_t>(m) * H + h) * D;
-                float* o_mh = out + (static_cast<std::size_t>(m) * H + h) * D;
-                float m_old = -std::numeric_limits<float>::infinity();
-                float sum_exp = 0.0f;
-                float acc[512];
-                for (int d = 0; d < D; ++d) acc[d] = 0.0f;
-                for (int blk = 0; blk < topk; blk += 64) {
-                    const int blk_end = std::min(blk + 64, topk);
-                    float scores[64];
-                    float m_blk = -std::numeric_limits<float>::infinity();
-                    for (int j = blk; j < blk_end; ++j) {
-                        const int32_t pos = idx_m[j];
-                        if (pos >= 0 && pos < S) {
-                            const float* kv_p = kv + static_cast<std::size_t>(pos) * D;
-                            float dot = 0.0f;
-                            for (int d = 0; d < D; ++d) dot += q_mh[d] * kv_p[d];
-                            const float sc = dot * softmax_scale;
-                            scores[j - blk] = sc;
-                            if (sc > m_blk) m_blk = sc;
-                        } else {
-                            scores[j - blk] = -std::numeric_limits<float>::infinity();
-                        }
-                    }
-                    const float m_new = std::max(m_old, m_blk);
-                    if (std::isfinite(m_new)) {
-                        const float rescale = std::isfinite(m_old) ? std::exp(m_old - m_new) : 0.0f;
-                        sum_exp *= rescale;
-                        for (int d = 0; d < D; ++d) acc[d] *= rescale;
-                        for (int j = blk; j < blk_end; ++j) {
-                            const int32_t pos = idx_m[j];
-                            if (pos >= 0 && pos < S) {
-                                const float p = bf16_r(std::exp(scores[j - blk] - m_new));
-                                sum_exp += p;
-                                const float* kv_p = kv + static_cast<std::size_t>(pos) * D;
-                                for (int d = 0; d < D; ++d) acc[d] += p * kv_p[d];
-                            }
-                        }
-                        m_old = m_new;
-                    }
-                }
-                if (attn_sink) {
-                    sum_exp += std::isfinite(m_old) ? std::exp(attn_sink[h] - m_old) : 1.0f;
-                }
-                const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-                for (int d = 0; d < D; ++d) o_mh[d] = acc[d] * inv_sum;
-            }
-        }
-        return;
-    }
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);

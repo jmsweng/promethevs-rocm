@@ -1837,7 +1837,17 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     }
     backend_->rmsnorm(h_final.data(), norm_weight_.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
     out_logits.resize(static_cast<std::size_t>(seqlen) * cfg_.vocab_size);
-    run_linear(head_weight_, norm_buf.data(), seqlen, out_logits.data(), stream);
+    if (cfg_.v41_1214_exact && seqlen > 8) {
+        // Prefill only needs the last token's logits (saves ~1s on long prompts).
+        const std::size_t last_t = static_cast<std::size_t>(seqlen - 1);
+        run_linear(head_weight_,
+                   norm_buf.data() + last_t * D,
+                   1,
+                   out_logits.data() + last_t * cfg_.vocab_size,
+                   stream);
+    } else {
+        run_linear(head_weight_, norm_buf.data(), seqlen, out_logits.data(), stream);
+    }
     ms_head = std::chrono::duration<double, std::milli>(clk::now() - th0).count();
     if (do_prof) {
         std::fprintf(stderr, "[profile] DONE seq=%d pos=%d mode=%s total_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f[io=%.1f] sh=%.1f head=%.1f)\n",

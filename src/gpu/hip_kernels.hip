@@ -201,6 +201,45 @@ __global__ void linear_f32_kernel(const float* __restrict__ x,
     }
 }
 
+__global__ void linear_f32_smalln_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ w,
+                                         int M, int N, int K,
+                                         float* __restrict__ out) {
+    const int n = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || n >= N) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* xm = x + static_cast<std::size_t>(m) * K;
+    const float* wn = w + static_cast<std::size_t>(n) * K;
+    float acc = 0.0f;
+    const int k4 = K >> 2;
+    const float4* xm4 = reinterpret_cast<const float4*>(xm);
+    const float4* wn4 = reinterpret_cast<const float4*>(wn);
+    for (int i = tid; i < k4; i += 256) {
+        const float4 a = xm4[i];
+        const float4 b = wn4[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    for (int k = (k4 << 2) + tid; k < K; k += 256) {
+        acc += xm[k] * wn[k];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down(acc, offset, 32);
+    }
+    __shared__ float s_warps[8];
+    if (lane == 0) s_warps[warp_id] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w_i = 0; w_i < 8; ++w_i) tot += s_warps[w_i];
+        out[static_cast<std::size_t>(m) * N + n] = tot;
+    }
+}
+
 __global__ void linear_bf16_kernel(const float* __restrict__ x,
                                    const uint16_t* __restrict__ w_bf16,
                                    int M, int N, int K,
@@ -894,8 +933,12 @@ void launch_grouped_wo_a_fp8(const uint8_t* a_q, const float* a_s, const uint8_t
 }
 
 void launch_linear_f32(const float* x, const float* w, int M, int N, int K, float* out, hipStream_t stream) {
-    dim3 grid((N + 3) / 4, M);
-    hipLaunchKernelGGL(linear_f32_kernel, grid, dim3(128), 0, stream, x, w, M, N, K, out);
+    if (N <= 512) {
+        hipLaunchKernelGGL(linear_f32_smalln_kernel, dim3(N, M), dim3(256), 0, stream, x, w, M, N, K, out);
+    } else {
+        dim3 grid((N + 3) / 4, M);
+        hipLaunchKernelGGL(linear_f32_kernel, grid, dim3(128), 0, stream, x, w, M, N, K, out);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
