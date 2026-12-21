@@ -526,11 +526,12 @@ void DeepSeekV41Model::precompute_yarn_rope() {
                             std::log(static_cast<double>(orig_len) / (static_cast<double>(n_rot) * 2.0 * pi))) /
                            (2.0 * std::log(static_cast<double>(theta)));
                 };
-                const double low = std::floor(find_corr(cfg_.beta_fast));
-                const double high = std::ceil(find_corr(cfg_.beta_slow));
+                const double low = std::max(std::floor(find_corr(cfg_.beta_fast)), 0.0);
+                const double high = std::min(std::ceil(find_corr(cfg_.beta_slow)), static_cast<double>(rd - 1));
                 const double span = std::max(high - low, 1e-3);
                 const double ramp = std::clamp((static_cast<double>(i) - low) / span, 0.0, 1.0);
-                inv_freq[i] = (1.0 - ramp) * (base / static_cast<double>(factor)) + ramp * base;
+                const double smooth = 1.0 - ramp;
+                inv_freq[i] = (base / static_cast<double>(factor)) * (1.0 - smooth) + base * smooth;
             } else {
                 inv_freq[i] = base;
             }

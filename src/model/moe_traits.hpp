@@ -402,6 +402,7 @@ struct ForwardState {
         std::vector<float> comp_score_state;  // [1] or [compress_ratio]
         int comp_partial_count = 0;
         int comp_len = 0;
+        int comp_ratio = 0;
         // Indexer K cache: [max_seq_len, index_head_dim]
         std::vector<float> index_k_cache;
     };
@@ -435,6 +436,7 @@ struct ForwardState {
                 static_cast<std::size_t>(std::max(1, cr)) * static_cast<std::size_t>(cfg.head_dim), 0.0f);
             lk.comp_partial_count = 0;
             lk.comp_len = 0;
+            lk.comp_ratio = cr;
             lk.index_k_cache.assign(
                 static_cast<std::size_t>(max_seq_len) * static_cast<std::size_t>(cfg.index_head_dim), 0.0f);
         }
@@ -475,9 +477,10 @@ struct ForwardState {
         if (static_cast<int>(engram_token_history.size()) > p0) {
             engram_token_history.resize(static_cast<std::size_t>(p0));
         }
-        // Reset partial compressor state to match rewound position.
+        // Reset partial compressor state and trim comp_len to match rewound position.
         for (auto& lk : layers) {
             lk.comp_partial_count = 0;
+            lk.comp_len = (lk.comp_ratio > 0) ? (p0 / lk.comp_ratio) : 0;
             std::fill(lk.comp_kv_state.begin(), lk.comp_kv_state.end(), 0.0f);
             std::fill(lk.comp_score_state.begin(), lk.comp_score_state.end(), 0.0f);
         }

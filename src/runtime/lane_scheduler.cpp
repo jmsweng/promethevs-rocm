@@ -200,6 +200,17 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
     if (lcp == P && lcp > 0 && leader().state.seq_pos != P) {
         lcp -= 1;
     }
+    // Align prefix-cache rewind down to a multiple of max compress_ratio so we never
+    // resume in the middle of an incomplete compressed-KV pooling group (cr=2).
+    if (lcp > 0 && lcp < P) {
+        int max_cr = 1;
+        for (int cr : model_->config().compress_ratios) {
+            if (cr > max_cr) max_cr = cr;
+        }
+        if (max_cr > 1) {
+            lcp = (lcp / max_cr) * max_cr;
+        }
+    }
     stats.cached_prefix_tokens = lcp;
 
     for (auto& lane : lanes_) {

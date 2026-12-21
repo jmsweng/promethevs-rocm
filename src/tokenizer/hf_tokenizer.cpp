@@ -926,7 +926,17 @@ std::vector<int32_t> HfTokenizer::encode(std::string_view text, bool add_special
         return out;
     }
     if (add_special_tokens && impl_->bos_id >= 0) {
-        out.push_back(impl_->bos_id);
+        bool already_has_bos = false;
+        if (static_cast<std::size_t>(impl_->bos_id) < impl_->id_to_token.size()) {
+            const std::string& bos_str = impl_->id_to_token[static_cast<std::size_t>(impl_->bos_id)];
+            if (!bos_str.empty() && text.size() >= bos_str.size() &&
+                text.compare(0, bos_str.size(), bos_str) == 0) {
+                already_has_bos = true;
+            }
+        }
+        if (!already_has_bos) {
+            out.push_back(impl_->bos_id);
+        }
     }
 
     std::size_t plain_start = 0;
