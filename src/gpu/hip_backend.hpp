@@ -67,6 +67,18 @@ public:
                                 float* out_accum,
                                 StreamKind stream = StreamKind::Lane0) override;
 
+    void shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
+                                  const uint8_t* w1_q, const float* w1_s,
+                                  const uint8_t* w2_q, const float* w2_s,
+                                  const uint8_t* w3_q, const float* w3_s,
+                                  float swiglu_limit, float* out,
+                                  StreamKind stream = StreamKind::Lane0) override;
+
+    void attn_out_proj_fp8(const float* attn_out, int M, int G, int out_g, int in_g, int D,
+                           const uint8_t* woa_q, const float* woa_s,
+                           const uint8_t* wob_q, const float* wob_s,
+                           float* out, StreamKind stream = StreamKind::Lane0) override;
+
     bool linear_fp8_wmma(const uint8_t* a_q, const float* a_s,
                          const uint8_t* w_q, const float* w_s,
                          int M, int N, int K, float* out,

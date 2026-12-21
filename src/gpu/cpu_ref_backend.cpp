@@ -313,6 +313,31 @@ void CpuRefBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_task
     }
 }
 
+void CpuRefBackend::shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
+                                             const uint8_t* w1_q, const float* w1_s,
+                                             const uint8_t* w2_q, const float* w2_s,
+                                             const uint8_t* w3_q, const float* w3_s,
+                                             float swiglu_limit, float* out,
+                                             StreamKind stream) {
+    std::vector<float> sg(static_cast<std::size_t>(M) * FF);
+    std::vector<float> su(static_cast<std::size_t>(M) * FF);
+    std::vector<float> sh(static_cast<std::size_t>(M) * FF);
+    linear_fp8_f32(x, w1_q, w1_s, M, FF, D, sg.data(), stream);
+    linear_fp8_f32(x, w3_q, w3_s, M, FF, D, su.data(), stream);
+    for (std::size_t i = 0; i < sh.size(); ++i) sh[i] = swiglu_val(sg[i], su[i], swiglu_limit);
+    linear_fp8_f32(sh.data(), w2_q, w2_s, M, D, FF, out, stream);
+}
+
+void CpuRefBackend::attn_out_proj_fp8(const float* attn_out, int M, int G, int out_g, int in_g, int D,
+                                      const uint8_t* woa_q, const float* woa_s,
+                                      const uint8_t* wob_q, const float* wob_s,
+                                      float* out, StreamKind stream) {
+    const int wo_out = G * out_g;
+    std::vector<float> o_lora(static_cast<std::size_t>(M) * wo_out);
+    grouped_wo_a_fp8_f32(attn_out, woa_q, woa_s, M, G, out_g, in_g, o_lora.data(), stream);
+    linear_fp8_f32(o_lora.data(), wob_q, wob_s, M, D, wo_out, out, stream);
+}
+
 void CpuRefBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                       const uint8_t* w1_c, const uint8_t* w1_s,
                                       const uint8_t* w2_c, const uint8_t* w2_s,

@@ -21,6 +21,7 @@ namespace promethevs::gpu {
 namespace hip_kernels {
 void upload_b2_gv_lut(const int16_t* gv_host, std::size_t bytes);
 void upload_fp_luts(const float* e4m3_host, const float* e8m0_host);
+void launch_swiglu_vec(const float* gate, const float* up, int N, float limit, float* out, hipStream_t stream);
 void launch_act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out, hipStream_t stream);
 void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale, hipStream_t stream);
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
@@ -1088,6 +1089,168 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
 
     HIP_CHECK(hipMemcpyAsync(out_accum, d_out_accum, out_bytes, hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
+}
+
+void HipBackend::shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
+                                          const uint8_t* w1_q, const float* w1_s,
+                                          const uint8_t* w2_q, const float* w2_s,
+                                          const uint8_t* w3_q, const float* w3_s,
+                                          float swiglu_limit, float* out, StreamKind stream) {
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const std::size_t kb_d = static_cast<std::size_t>(D) / 32;
+    const std::size_t nb_ff = (static_cast<std::size_t>(FF) + 31) / 32;
+    const std::size_t kb_ff = static_cast<std::size_t>(FF) / 32;
+    const std::size_t nb_d = (static_cast<std::size_t>(D) + 31) / 32;
+
+    const std::size_t x_bytes = static_cast<std::size_t>(M) * D * sizeof(float);
+    const std::size_t ff_bytes = static_cast<std::size_t>(M) * FF * sizeof(float);
+
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(x_bytes));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(std::max<std::size_t>(static_cast<std::size_t>(M) * D, static_cast<std::size_t>(M) * FF)));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[2].ensure(std::max<std::size_t>(static_cast<std::size_t>(M) * kb_d, static_cast<std::size_t>(M) * kb_ff) * sizeof(float)));
+    auto* d_gate = static_cast<float*>(scratch_[si].bufs[5].ensure(ff_bytes));
+    auto* d_up = static_cast<float*>(scratch_[si].bufs[6].ensure(ff_bytes));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[7].ensure(x_bytes));
+
+    if (x_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_h2d.ensure(x_bytes)) {
+            std::memcpy(p, x, x_bytes);
+            HIP_CHECK(hipMemcpyAsync(d_x, p, x_bytes, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(d_x, x, x_bytes, hipMemcpyHostToDevice, st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(d_x, x, x_bytes, hipMemcpyHostToDevice, st));
+    }
+
+    // 1. Quantize x ONCE on GPU for both w1 and w3!
+    hip_kernels::launch_act_quant_fp8(d_x, M, D, d_aq, d_as, st);
+
+    auto run_w = [&](const uint8_t* wq, const float* ws, int N_w, int K_w, std::size_t nb_w, std::size_t kb_w, float* d_dst) {
+        const std::size_t wq_b = static_cast<std::size_t>(N_w) * K_w;
+        const std::size_t ws_b = nb_w * kb_w * sizeof(float);
+        const uint8_t* d_wq = nullptr;
+        const float* d_ws = nullptr;
+        if (!get_or_upload_dense(wq, wq_b, ws, ws_b, streams_[si], d_wq, d_ws)) {
+            auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(wq_b));
+            auto* tws = static_cast<float*>(scratch_[si].bufs[4].ensure(ws_b));
+            HIP_CHECK(hipMemcpyAsync(twq, wq, wq_b, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tws, ws, ws_b, hipMemcpyHostToDevice, st));
+            d_wq = twq; d_ws = tws;
+        }
+        hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N_w, K_w, d_dst, st);
+    };
+
+    run_w(w1_q, w1_s, FF, D, nb_ff, kb_d, d_gate);
+    run_w(w3_q, w3_s, FF, D, nb_ff, kb_d, d_up);
+
+    // 2. SwiGLU in-place on GPU (d_gate = silu(d_gate) * d_up)
+    hip_kernels::launch_swiglu_vec(d_gate, d_up, M * FF, swiglu_limit, d_gate, st);
+
+    // 3. Quantize hidden & run w2 on GPU
+    hip_kernels::launch_act_quant_fp8(d_gate, M, FF, d_aq, d_as, st);
+    run_w(w2_q, w2_s, D, FF, nb_d, kb_ff, d_out);
+
+    // 4. Single D2H + sync!
+    if (x_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_d2h.ensure(x_bytes)) {
+            HIP_CHECK(hipMemcpyAsync(p, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::memcpy(out, p, x_bytes);
+        } else {
+            HIP_CHECK(hipMemcpyAsync(out, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(out, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+        HIP_CHECK(hipStreamSynchronize(st));
+    }
+}
+
+void HipBackend::attn_out_proj_fp8(const float* attn_out, int M, int G, int out_g, int in_g, int D,
+                                   const uint8_t* woa_q, const float* woa_s,
+                                   const uint8_t* wob_q, const float* wob_s,
+                                   float* out, StreamKind stream) {
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const int total_in = G * in_g;
+    const int wo_out = G * out_g;
+    const std::size_t kb_g = static_cast<std::size_t>(in_g) / 32;
+    const std::size_t nb_g = (static_cast<std::size_t>(out_g) + 31) / 32;
+    const std::size_t woa_qb = static_cast<std::size_t>(wo_out) * in_g;
+    const std::size_t woa_sb = static_cast<std::size_t>(G) * nb_g * kb_g * sizeof(float);
+
+    const std::size_t kb_b = static_cast<std::size_t>(wo_out) / 32;
+    const std::size_t nb_b = (static_cast<std::size_t>(D) + 31) / 32;
+    const std::size_t wob_qb = static_cast<std::size_t>(D) * wo_out;
+    const std::size_t wob_sb = nb_b * kb_b * sizeof(float);
+
+    const std::size_t in_bytes = static_cast<std::size_t>(M) * total_in * sizeof(float);
+    const std::size_t mid_bytes = static_cast<std::size_t>(M) * wo_out * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(M) * D * sizeof(float);
+
+    auto* d_in = static_cast<float*>(scratch_[si].bufs[5].ensure(in_bytes));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * std::max(total_in, wo_out)));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(M) * std::max<std::size_t>(G * kb_g, kb_b) * sizeof(float)));
+    auto* d_mid = static_cast<float*>(scratch_[si].bufs[2].ensure(mid_bytes));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[6].ensure(out_bytes));
+
+    if (in_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_h2d.ensure(in_bytes)) {
+            std::memcpy(p, attn_out, in_bytes);
+            HIP_CHECK(hipMemcpyAsync(d_in, p, in_bytes, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(d_in, attn_out, in_bytes, hipMemcpyHostToDevice, st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(d_in, attn_out, in_bytes, hipMemcpyHostToDevice, st));
+    }
+
+    // 1. grouped_wo_a on GPU
+    hip_kernels::launch_act_quant_fp8(d_in, M, total_in, d_aq, d_as, st);
+    const uint8_t* d_woaq = nullptr;
+    const float* d_woas = nullptr;
+    if (!get_or_upload_dense(woa_q, woa_qb, woa_s, woa_sb, streams_[si], d_woaq, d_woas)) {
+        auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(woa_qb));
+        auto* tws = static_cast<float*>(scratch_[si].bufs[4].ensure(woa_sb));
+        HIP_CHECK(hipMemcpyAsync(twq, woa_q, woa_qb, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(tws, woa_s, woa_sb, hipMemcpyHostToDevice, st));
+        d_woaq = twq; d_woas = tws;
+    }
+    hip_kernels::launch_grouped_wo_a_fp8(d_aq, d_as, d_woaq, d_woas, M, G, out_g, in_g, d_mid, st);
+
+    // 2. wo_b directly from d_mid on GPU (zero D2H/H2D of o_lora!)
+    hip_kernels::launch_act_quant_fp8(d_mid, M, wo_out, d_aq, d_as, st);
+    const uint8_t* d_wobq = nullptr;
+    const float* d_wobs = nullptr;
+    if (!get_or_upload_dense(wob_q, wob_qb, wob_s, wob_sb, streams_[si], d_wobq, d_wobs)) {
+        auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(wob_qb));
+        auto* tws = static_cast<float*>(scratch_[si].bufs[4].ensure(wob_sb));
+        HIP_CHECK(hipMemcpyAsync(twq, wob_q, wob_qb, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(tws, wob_s, wob_sb, hipMemcpyHostToDevice, st));
+        d_wobq = twq; d_wobs = tws;
+    }
+    hip_kernels::launch_linear_fp8(d_aq, d_as, d_wobq, d_wobs, M, D, wo_out, d_out, st);
+
+    // 3. Single D2H + sync!
+    if (out_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_d2h.ensure(out_bytes)) {
+            HIP_CHECK(hipMemcpyAsync(p, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::memcpy(out, p, out_bytes);
+        } else {
+            HIP_CHECK(hipMemcpyAsync(out, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(out, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+        HIP_CHECK(hipStreamSynchronize(st));
+    }
 }
 
 void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_sink,

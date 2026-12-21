@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -1577,9 +1578,19 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                 1, seqlen, H, RD, HD, true, stream);
         }
 
-        o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
-        run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
-        run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+        if (!lw.wo_a.w_q.empty() && !lw.wo_b.w_q.empty()) {
+            const int G = cfg_.o_groups;
+            const int in_g = (cfg_.n_heads / G) * cfg_.head_dim;
+            const int out_g = lw.wo_a.N / G;
+            backend_->attn_out_proj_fp8(attn_out.data(), seqlen, G, out_g, in_g, D,
+                                        lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                                        lw.wo_b.w_q.data(), lw.wo_b.w_s.data(),
+                                        sub_out.data(), stream);
+        } else {
+            o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
+            run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
+            run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+        }
 
         std::vector<float> attn_pre_saved;
         if (cfg_.v41_1214_exact) {
@@ -1631,15 +1642,34 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             }
         }
 
+        bool shared_done = false;
+        std::vector<float> shared_out;
         if (mode == ExecMode::Cheap && cache_ != nullptr && !exp_groups.empty()) {
-            // Parallel io_uring prefetch of all cold experts for this layer in one syscall.
+            // Overlap NVMe io_uring prefetch of routed experts with GPU shared_experts!
             std::vector<uint16_t> prefetch_eids;
             prefetch_eids.reserve(exp_groups.size());
             for (const auto& kv : exp_groups) {
                 prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
             }
             const auto tio0 = clk::now();
-            cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+            auto pref_fut = std::async(std::launch::async, [this, l, &prefetch_eids]() {
+                cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+            });
+
+            // Run fused GPU-resident shared_experts concurrently while NVMe reads are in flight!
+            if (!lw.shared_w1.w_q.empty() && !lw.shared_w2.w_q.empty() && !lw.shared_w3.w_q.empty()) {
+                const auto ts0 = clk::now();
+                shared_out.resize(static_cast<std::size_t>(seqlen) * D);
+                backend_->shared_expert_fp8_swiglu(norm_buf.data(), seqlen, D, FF,
+                                                   lw.shared_w1.w_q.data(), lw.shared_w1.w_s.data(),
+                                                   lw.shared_w2.w_q.data(), lw.shared_w2.w_s.data(),
+                                                   lw.shared_w3.w_q.data(), lw.shared_w3.w_s.data(),
+                                                   cfg_.swiglu_limit, shared_out.data(), stream);
+                shared_done = true;
+                ms_shared += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+            }
+
+            pref_fut.get();
             const auto tio1 = clk::now();
             ms_io += std::chrono::duration<double, std::milli>(tio1 - tio0).count();
 
@@ -1898,7 +1928,23 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
 
         const auto te1 = clk::now();
         ms_exp += std::chrono::duration<double, std::milli>(te1 - tg1).count();
-        {
+        if (shared_done) {
+            for (std::size_t i = 0; i < sub_out.size(); ++i) {
+                sub_out[i] += shared_out[i];
+            }
+        } else if (!lw.shared_w1.w_q.empty() && !lw.shared_w2.w_q.empty() && !lw.shared_w3.w_q.empty()) {
+            std::vector<float> so(static_cast<std::size_t>(seqlen) * D);
+            backend_->shared_expert_fp8_swiglu(norm_buf.data(), seqlen, D, FF,
+                                               lw.shared_w1.w_q.data(), lw.shared_w1.w_s.data(),
+                                               lw.shared_w2.w_q.data(), lw.shared_w2.w_s.data(),
+                                               lw.shared_w3.w_q.data(), lw.shared_w3.w_s.data(),
+                                               cfg_.swiglu_limit, so.data(), stream);
+            for (std::size_t i = 0; i < sub_out.size(); ++i) {
+                sub_out[i] += so[i];
+            }
+            const auto ts1 = clk::now();
+            ms_shared += std::chrono::duration<double, std::milli>(ts1 - te1).count();
+        } else {
             std::vector<float> sg(static_cast<std::size_t>(seqlen) * FF);
             std::vector<float> su(static_cast<std::size_t>(seqlen) * FF);
             std::vector<float> sh(static_cast<std::size_t>(seqlen) * FF);
@@ -1912,9 +1958,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             for (std::size_t i = 0; i < sub_out.size(); ++i) {
                 sub_out[i] += so[i];
             }
+            const auto ts1 = clk::now();
+            ms_shared += std::chrono::duration<double, std::milli>(ts1 - te1).count();
         }
-        const auto ts1 = clk::now();
-        ms_shared += std::chrono::duration<double, std::milli>(ts1 - te1).count();
 
         if (cfg_.v41_1214_exact) {
             apply_hc_post_1214(comb_out.data(), post_out.data(), sub_out.data(), h.data());

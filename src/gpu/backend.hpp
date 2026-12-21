@@ -94,6 +94,27 @@ public:
         (void)out_accum; (void)stream;
     }
 
+    // Fused GPU-resident shared expert: w1(x), w3(x), SwiGLU, w2(h) in 1 sync.
+    virtual void shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
+                                          const uint8_t* w1_q, const float* w1_s,
+                                          const uint8_t* w2_q, const float* w2_s,
+                                          const uint8_t* w3_q, const float* w3_s,
+                                          float swiglu_limit, float* out,
+                                          StreamKind stream = StreamKind::Lane0) {
+        (void)x; (void)M; (void)D; (void)FF; (void)w1_q; (void)w1_s;
+        (void)w2_q; (void)w2_s; (void)w3_q; (void)w3_s; (void)swiglu_limit;
+        (void)out; (void)stream;
+    }
+
+    // Fused GPU-resident attention output projection: grouped_wo_a -> wo_b in 1 sync.
+    virtual void attn_out_proj_fp8(const float* attn_out, int M, int G, int out_g, int in_g, int D,
+                                   const uint8_t* woa_q, const float* woa_s,
+                                   const uint8_t* wob_q, const float* wob_s,
+                                   float* out, StreamKind stream = StreamKind::Lane0) {
+        (void)attn_out; (void)M; (void)G; (void)out_g; (void)in_g; (void)D;
+        (void)woa_q; (void)woa_s; (void)wob_q; (void)wob_s; (void)out; (void)stream;
+    }
+
     virtual void expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                    const uint8_t* w1_c, const uint8_t* w1_s,
                                    const uint8_t* w2_c, const uint8_t* w2_s,
