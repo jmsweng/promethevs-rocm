@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 
 ENGINE_URL = os.environ.get("PROMETHEVS_ENGINE_URL", "http://127.0.0.1:8099").rstrip("/")
+PROXY_HOST = os.environ.get("PROMETHEVS_PROXY_HOST", "127.0.0.1")
 PROXY_PORT = int(os.environ.get("PROMETHEVS_PROXY_PORT", "8100"))
 MODEL_ID = os.environ.get("PROMETHEVS_MODEL_ID", "deepseek-v4.1-flash")
 ENCODING_PATH = os.environ.get("PROMETHEVS_ENCODING_PATH", "")
@@ -213,6 +214,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(503, {"status": "degraded", "error": str(e)})
         elif path == "/v1/models":
+            try:
+                engine_get("/health")
+            except Exception as e:
+                self._send_json(503, {"error": f"engine not ready: {e}"})
+                return
             self._send_json(
                 200,
                 {
@@ -389,8 +395,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", PROXY_PORT), ProxyHandler)
-    print(f"[proxy.py] listening on http://127.0.0.1:{PROXY_PORT}/v1 -> {ENGINE_URL}", flush=True)
+    server = ThreadingHTTPServer((PROXY_HOST, PROXY_PORT), ProxyHandler)
+    print(f"[proxy.py] Ready on port {PROXY_PORT} (http://{PROXY_HOST}:{PROXY_PORT}/v1 -> {ENGINE_URL})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
