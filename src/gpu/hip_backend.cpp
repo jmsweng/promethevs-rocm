@@ -447,11 +447,7 @@ void HipBackend::linear_fp8_f32(const float* x,
         d_ws = tmp_ws;
     }
 
-    if (M >= 16 && gcn_arch_.find("gfx12") != std::string::npos) {
-        hip_kernels::launch_linear_fp8_wmma(d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
-    } else {
-        hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
-    }
+    hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N, K, d_out, st);
     HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * N * sizeof(float), hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
 }

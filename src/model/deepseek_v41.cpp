@@ -1287,7 +1287,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     const bool do_prof = (std::getenv("PROMETHEVS_PROFILE") != nullptr);
     using clk = std::chrono::steady_clock;
     const auto t_fwd0 = clk::now();
-    double ms_engram = 0, ms_hc = 0, ms_attn = 0, ms_gate = 0, ms_exp = 0, ms_shared = 0, ms_head = 0;
+    double ms_engram = 0, ms_hc = 0, ms_attn = 0, ms_gate = 0, ms_io = 0, ms_exp = 0, ms_shared = 0, ms_head = 0;
     int active_kv_src = -1;
 
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -1622,7 +1622,10 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             for (const auto& kv : exp_groups) {
                 prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
             }
+            const auto tio0 = clk::now();
             cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+            const auto tio1 = clk::now();
+            ms_io += std::chrono::duration<double, std::milli>(tio1 - tio0).count();
 
             // Acquire all experts and dispatch them as one batched GPU call (1 sync per layer).
             struct HeldTask {
@@ -1837,10 +1840,10 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     run_linear(head_weight_, norm_buf.data(), seqlen, out_logits.data(), stream);
     ms_head = std::chrono::duration<double, std::milli>(clk::now() - th0).count();
     if (do_prof) {
-        std::fprintf(stderr, "[profile] DONE seq=%d pos=%d mode=%s total_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f sh=%.1f head=%.1f)\n",
+        std::fprintf(stderr, "[profile] DONE seq=%d pos=%d mode=%s total_ms=%.1f (eng=%.1f hc=%.1f attn=%.1f gate=%.1f exp=%.1f[io=%.1f] sh=%.1f head=%.1f)\n",
                      seqlen, start_pos, mode == ExecMode::Cheap ? "cheap" : "exact",
                      std::chrono::duration<double, std::milli>(clk::now() - t_fwd0).count(),
-                     ms_engram, ms_hc, ms_attn, ms_gate, ms_exp, ms_shared, ms_head);
+                     ms_engram, ms_hc, ms_attn, ms_gate, ms_exp, ms_io, ms_shared, ms_head);
     }
 
     state.seq_pos = start_pos + seqlen;
