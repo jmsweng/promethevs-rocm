@@ -311,10 +311,11 @@ void make_synthetic_fp4_expert(DeepSeekV41Model::FP4Expert& exp, int D, int FF, 
 }  // namespace
 
 DeepSeekV41Model::PlaneStore::~PlaneStore() {
-    if (fd >= 0) {
-        ::close(fd);
-        fd = -1;
+    for (int f : fds) {
+        if (f >= 0) ::close(f);
     }
+    fds.clear();
+    fd = -1;
 }
 
 DeepSeekV41Model::DeepSeekV41Model(MoEModelConfig cfg,
@@ -357,41 +358,64 @@ bool DeepSeekV41Model::attach_plane_store(const std::string& pl_pack_path,
                                           const std::string& pl_idx_path,
                                           const std::string& cb_path,
                                           std::string* err) {
-    const std::string idx_p = pl_idx_path.empty() ? (pl_pack_path + ".idx") : pl_idx_path;
+    // Support semicolon-separated multi-pack paths (e.g. dual-NVMe sharding); later shards override earlier ones.
+    std::vector<std::string> pack_paths;
+    {
+        std::size_t pos = 0;
+        while (pos < pl_pack_path.size()) {
+            const std::size_t semi = pl_pack_path.find(';', pos);
+            std::string part = (semi == std::string::npos) ? pl_pack_path.substr(pos)
+                                                           : pl_pack_path.substr(pos, semi - pos);
+            if (!part.empty()) pack_paths.push_back(std::move(part));
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+    }
+    if (pack_paths.empty()) {
+        if (err) *err = "Empty plane pack path";
+        return false;
+    }
+
     auto ps = std::make_unique<PlaneStore>();
-    ps->fd = ::open(pl_pack_path.c_str(), O_RDONLY);
-    if (ps->fd < 0) {
-        if (err) *err = "Failed to open plane pack: " + pl_pack_path;
-        return false;
-    }
+    for (std::size_t pi = 0; pi < pack_paths.size(); ++pi) {
+        const std::string& pp = pack_paths[pi];
+        const std::string idx_p = (pi == 0 && !pl_idx_path.empty()) ? pl_idx_path : (pp + ".idx");
+        int cur_fd = ::open(pp.c_str(), O_RDONLY);
+        if (cur_fd < 0) {
+            if (err) *err = "Failed to open plane pack: " + pp;
+            return false;
+        }
+        ps->fds.push_back(cur_fd);
+        if (ps->fd < 0) ps->fd = cur_fd;
 
-    int ix_fd = ::open(idx_p.c_str(), O_RDONLY);
-    if (ix_fd < 0) {
-        if (err) *err = "Failed to open plane index: " + idx_p;
-        return false;
-    }
-    pl_disk::PlaneIndexHeader hdr{};
-    if (!pl_disk::pread_all(ix_fd, &hdr, sizeof(hdr), 0) ||
-        std::memcmp(hdr.magic, "HV41PLIX", 8) != 0) {
+        int ix_fd = ::open(idx_p.c_str(), O_RDONLY);
+        if (ix_fd < 0) {
+            if (err) *err = "Failed to open plane index: " + idx_p;
+            return false;
+        }
+        pl_disk::PlaneIndexHeader hdr{};
+        if (!pl_disk::pread_all(ix_fd, &hdr, sizeof(hdr), 0) ||
+            std::memcmp(hdr.magic, "HV41PLIX", 8) != 0) {
+            ::close(ix_fd);
+            if (err) *err = "Invalid HV41PLIX header: " + idx_p;
+            return false;
+        }
+        std::vector<pl_disk::PlaneIndexEntry> entries(hdr.count);
+        if (hdr.count > 0 &&
+            !pl_disk::pread_all(ix_fd, entries.data(),
+                                entries.size() * sizeof(pl_disk::PlaneIndexEntry), sizeof(hdr))) {
+            ::close(ix_fd);
+            if (err) *err = "Failed to read HV41PLIX entries: " + idx_p;
+            return false;
+        }
         ::close(ix_fd);
-        if (err) *err = "Invalid HV41PLIX header: " + idx_p;
-        return false;
-    }
-    std::vector<pl_disk::PlaneIndexEntry> entries(hdr.count);
-    if (hdr.count > 0 &&
-        !pl_disk::pread_all(ix_fd, entries.data(),
-                            entries.size() * sizeof(pl_disk::PlaneIndexEntry), sizeof(hdr))) {
-        ::close(ix_fd);
-        if (err) *err = "Failed to read HV41PLIX entries: " + idx_p;
-        return false;
-    }
-    ::close(ix_fd);
 
-    ps->index.reserve(entries.size());
-    for (const auto& e : entries) {
-        const uint32_t key = storage::make_key(static_cast<uint16_t>(e.layer),
-                                               static_cast<uint16_t>(e.expert));
-        ps->index[key] = PlaneIndexLoc{e.offset, e.w1_bytes, e.w2_bytes, e.w3_bytes};
+        ps->index.reserve(std::max(ps->index.size(), entries.size()));
+        for (const auto& e : entries) {
+            const uint32_t key = storage::make_key(static_cast<uint16_t>(e.layer),
+                                                   static_cast<uint16_t>(e.expert));
+            ps->index[key] = PlaneIndexLoc{cur_fd, e.offset, e.w1_bytes, e.w2_bytes, e.w3_bytes};
+        }
     }
 
     if (!cb_path.empty()) {
@@ -950,7 +974,7 @@ bool DeepSeekV41Model::restore_fp4_from_plane(int layer, int expert,
     const auto& loc = it->second;
     const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
     std::vector<uint8_t> pl_buf(total);
-    if (!pl_disk::pread_all(plane_store_->fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+    if (!pl_disk::pread_all(loc.fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
         return false;
     }
 
@@ -1920,7 +1944,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                     const auto& loc = pit->second;
                     const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
                     if (slot.pl_buf.size() < total) slot.pl_buf.resize(total);
-                    if (!pl_disk::pread_all(plane_store_->fd, slot.pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+                    if (!pl_disk::pread_all(loc.fd, slot.pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
                         continue;
                     }
                     const std::size_t w1c_b = static_cast<std::size_t>(uFF) * (uD / 2);

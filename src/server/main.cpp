@@ -311,75 +311,102 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Optional io_uring ExpertCache from --b2-pack
-    int b2_fd = -1;
+    // 3. Optional io_uring ExpertCache from --b2-pack (supports semicolon-separated multi-pack sharding)
+    std::vector<int> b2_fds;
+    auto close_b2_fds = [&]() {
+        for (int fd : b2_fds) {
+            if (fd >= 0) ::close(fd);
+        }
+        b2_fds.clear();
+    };
     std::unique_ptr<promethevs::storage::UringReader> uring_reader;
     std::unique_ptr<promethevs::storage::ExpertCache> expert_cache;
     std::size_t b2_w1_sec = 0, b2_w2_sec = 0, b2_w3_sec = 0;
 
     if (!args.b2_pack_path.empty()) {
-        b2_fd = ::open(args.b2_pack_path.c_str(), O_RDONLY | O_DIRECT);
-        if (b2_fd < 0) {
-            // Fallback without O_DIRECT (e.g., tmpfs in tests)
-            b2_fd = ::open(args.b2_pack_path.c_str(), O_RDONLY);
+        std::vector<std::string> b2_paths;
+        {
+            std::size_t pos = 0;
+            while (pos < args.b2_pack_path.size()) {
+                const std::size_t semi = args.b2_pack_path.find(';', pos);
+                std::string part = (semi == std::string::npos)
+                                       ? args.b2_pack_path.substr(pos)
+                                       : args.b2_pack_path.substr(pos, semi - pos);
+                if (!part.empty()) b2_paths.push_back(std::move(part));
+                if (semi == std::string::npos) break;
+                pos = semi + 1;
+            }
         }
-        if (b2_fd < 0) {
-            std::fprintf(stderr, "[promethevs-server] error: failed to open --b2-pack %s\n",
-                         args.b2_pack_path.c_str());
-            return 1;
-        }
-        B2PackHeaderDisk hdr{};
-        if (!pread_all(b2_fd, &hdr, sizeof(hdr), 0) || std::memcmp(hdr.magic, "HV41B2PK", 8) != 0) {
-            std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2PK header in %s\n",
-                         args.b2_pack_path.c_str());
-            ::close(b2_fd);
-            return 1;
-        }
-        b2_w1_sec = static_cast<std::size_t>(hdr.w1_section_bytes);
-        b2_w2_sec = static_cast<std::size_t>(hdr.w2_section_bytes);
-        b2_w3_sec = static_cast<std::size_t>(hdr.w3_section_bytes);
-
-        const std::string idx_path = args.b2_pack_path + ".idx";
-        int ix_fd = ::open(idx_path.c_str(), O_RDONLY);
-        if (ix_fd < 0) {
-            std::fprintf(stderr, "[promethevs-server] error: failed to open %s\n", idx_path.c_str());
-            ::close(b2_fd);
-            return 1;
-        }
-        B2IndexHeaderDisk ix_hdr{};
-        if (!pread_all(ix_fd, &ix_hdr, sizeof(ix_hdr), 0) ||
-            std::memcmp(ix_hdr.magic, "HV41B2IX", 8) != 0) {
-            std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2IX header in %s\n", idx_path.c_str());
-            ::close(ix_fd);
-            ::close(b2_fd);
-            return 1;
-        }
-        std::vector<B2IndexEntryDisk> entries(ix_hdr.count);
-        if (ix_hdr.count > 0 &&
-            !pread_all(ix_fd, entries.data(),
-                       entries.size() * sizeof(B2IndexEntryDisk), sizeof(ix_hdr))) {
-            std::fprintf(stderr, "[promethevs-server] error: failed to read %s\n", idx_path.c_str());
-            ::close(ix_fd);
-            ::close(b2_fd);
-            return 1;
-        }
-        ::close(ix_fd);
-
         const std::size_t cap_bytes = static_cast<std::size_t>(
             std::max(0.25, args.cache_gb) * 1024.0 * 1024.0 * 1024.0);
         uring_reader = std::make_unique<promethevs::storage::UringReader>(32);
         expert_cache = std::make_unique<promethevs::storage::ExpertCache>(
             cap_bytes, uring_reader.get());
-        for (const auto& e : entries) {
-            expert_cache->register_location(
-                static_cast<uint16_t>(e.layer),
-                static_cast<uint16_t>(e.expert),
-                b2_fd, e.offset,
-                static_cast<std::size_t>(hdr.expert_record_bytes),
-                true);
+
+        std::size_t total_reg = 0;
+        for (std::size_t pi = 0; pi < b2_paths.size(); ++pi) {
+            const std::string& bp = b2_paths[pi];
+            int fd = ::open(bp.c_str(), O_RDONLY | O_DIRECT);
+            if (fd < 0) fd = ::open(bp.c_str(), O_RDONLY);
+            if (fd < 0) {
+                std::fprintf(stderr, "[promethevs-server] error: failed to open --b2-pack %s\n", bp.c_str());
+                close_b2_fds();
+                return 1;
+            }
+            b2_fds.push_back(fd);
+
+            B2PackHeaderDisk hdr{};
+            if (!pread_all(fd, &hdr, sizeof(hdr), 0) || std::memcmp(hdr.magic, "HV41B2PK", 8) != 0) {
+                std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2PK header in %s\n", bp.c_str());
+                close_b2_fds();
+                return 1;
+            }
+            if (b2_w1_sec == 0) {
+                b2_w1_sec = static_cast<std::size_t>(hdr.w1_section_bytes);
+                b2_w2_sec = static_cast<std::size_t>(hdr.w2_section_bytes);
+                b2_w3_sec = static_cast<std::size_t>(hdr.w3_section_bytes);
+            }
+
+            const std::string idx_path = bp + ".idx";
+            int ix_fd = ::open(idx_path.c_str(), O_RDONLY);
+            if (ix_fd < 0) {
+                std::fprintf(stderr, "[promethevs-server] error: failed to open %s\n", idx_path.c_str());
+                close_b2_fds();
+                return 1;
+            }
+            B2IndexHeaderDisk ix_hdr{};
+            if (!pread_all(ix_fd, &ix_hdr, sizeof(ix_hdr), 0) ||
+                std::memcmp(ix_hdr.magic, "HV41B2IX", 8) != 0) {
+                std::fprintf(stderr, "[promethevs-server] error: invalid HV41B2IX header in %s\n", idx_path.c_str());
+                ::close(ix_fd);
+                close_b2_fds();
+                return 1;
+            }
+            std::vector<B2IndexEntryDisk> entries(ix_hdr.count);
+            if (ix_hdr.count > 0 &&
+                !pread_all(ix_fd, entries.data(),
+                           entries.size() * sizeof(B2IndexEntryDisk), sizeof(ix_hdr))) {
+                std::fprintf(stderr, "[promethevs-server] error: failed to read %s\n", idx_path.c_str());
+                ::close(ix_fd);
+                close_b2_fds();
+                return 1;
+            }
+            ::close(ix_fd);
+
+            for (const auto& e : entries) {
+                expert_cache->register_location(
+                    static_cast<uint16_t>(e.layer),
+                    static_cast<uint16_t>(e.expert),
+                    fd, e.offset,
+                    static_cast<std::size_t>(hdr.expert_record_bytes),
+                    true);
+            }
+            total_reg += entries.size();
+            std::fprintf(stderr, "[promethevs-server] registered %zu b2 experts from %s\n",
+                         entries.size(), bp.c_str());
         }
-        std::fprintf(stderr, "[promethevs-server] ExpertCache ready: %zu b2 experts, %.2f GiB cap\n",
-                     entries.size(), args.cache_gb);
+        std::fprintf(stderr, "[promethevs-server] ExpertCache ready: %zu b2 shard registrations across %zu file(s), %.2f GiB cap\n",
+                     total_reg, b2_paths.size(), args.cache_gb);
     }
 
     // Optional MTP b2 pack (auto-detected beside --b2-pack as mtp_experts.b2pk)
@@ -388,7 +415,7 @@ int main(int argc, char** argv) {
     if (expert_cache) {
         std::string mtp_path = args.mtp_b2_pack_path;
         if (mtp_path.empty() && !args.b2_pack_path.empty()) {
-            const auto cand = std::filesystem::path(args.b2_pack_path).parent_path() / "mtp_experts.b2pk";
+            const auto cand = std::filesystem::path(first_dir_of(args.b2_pack_path)).parent_path() / "mtp_experts.b2pk";
             if (std::filesystem::exists(cand)) mtp_path = cand.string();
         }
         if (!mtp_path.empty()) {
@@ -441,14 +468,14 @@ int main(int argc, char** argv) {
     if (!args.plane_pack_path.empty()) {
         std::string cb_path = args.codebook_path;
         if (cb_path.empty()) {
-            const auto dir = std::filesystem::path(args.plane_pack_path).parent_path();
+            const auto dir = std::filesystem::path(first_dir_of(args.plane_pack_path)).parent_path();
             const auto cand = dir / "plane_codebook.bin";
             if (std::filesystem::exists(cand)) cb_path = cand.string();
         }
         std::string err;
         if (!model->attach_plane_store(args.plane_pack_path, "", cb_path, &err)) {
             std::fprintf(stderr, "[promethevs-server] error attaching plane store: %s\n", err.c_str());
-            if (b2_fd >= 0) ::close(b2_fd);
+            close_b2_fds();
             return 1;
         }
         std::fprintf(stderr, "[promethevs-server] attached plane store %s (codebook=%s)\n",
@@ -459,7 +486,7 @@ int main(int argc, char** argv) {
     if (!args.synthetic_smoke) {
         std::string em_path = args.engram_meta_path;
         if (em_path.empty() && !args.b2_pack_path.empty()) {
-            const auto cand = std::filesystem::path(args.b2_pack_path).parent_path() / "engram_meta.bin";
+            const auto cand = std::filesystem::path(first_dir_of(args.b2_pack_path)).parent_path() / "engram_meta.bin";
             if (std::filesystem::exists(cand)) em_path = cand.string();
         }
         if (em_path.empty() && !args.model_dir.empty()) {
@@ -485,12 +512,12 @@ int main(int argc, char** argv) {
         if (!model->load_from_safetensors(args.model_dir, &err)) {
             std::fprintf(stderr, "[promethevs-server] failed to load model from '%s': %s\n",
                          args.model_dir.c_str(), err.c_str());
-            if (b2_fd >= 0) ::close(b2_fd);
+            close_b2_fds();
             return 1;
         }
     } else {
         std::fprintf(stderr, "[promethevs-server] error: specify --model-dir or --synthetic-smoke\n");
-        if (b2_fd >= 0) ::close(b2_fd);
+        close_b2_fds();
         return 1;
     }
 
@@ -678,7 +705,7 @@ int main(int argc, char** argv) {
     if (!server.start()) {
         std::fprintf(stderr, "[promethevs-server] failed to bind 127.0.0.1:%u\n",
                      static_cast<unsigned>(args.port));
-        if (b2_fd >= 0) ::close(b2_fd);
+        close_b2_fds();
         return 1;
     }
 
@@ -691,7 +718,7 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[promethevs-server] shutting down...\n");
     server.stop();
-    if (b2_fd >= 0) ::close(b2_fd);
+    close_b2_fds();
     if (mtp_b2_fd >= 0) ::close(mtp_b2_fd);
     return 0;
 }

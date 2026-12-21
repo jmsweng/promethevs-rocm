@@ -6,6 +6,15 @@ export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
 
 MODEL_DIR="${PROMETHEVS_MODEL_DIR:-/models/DeepSeek-V4.1-Flash-1214}"
 STORES_DIR="${PROMETHEVS_STORES_DIR:-/models/DeepSeek-V4.1-Flash-1214-stores}"
+STORES_DIR_NVME1="${PROMETHEVS_STORES_DIR_NVME1:-/models_nvme1/DeepSeek-V4.1-Flash-1214-stores}"
+B2_PACK_ARG="${STORES_DIR}/experts.b2pk"
+if [[ -f "${STORES_DIR_NVME1}/experts_nvme1.b2pk" ]]; then
+    B2_PACK_ARG="${B2_PACK_ARG};${STORES_DIR_NVME1}/experts_nvme1.b2pk"
+fi
+PLANE_PACK_ARG="${STORES_DIR}/experts.plpk"
+if [[ -f "${STORES_DIR_NVME1}/experts_nvme1.plpk" ]]; then
+    PLANE_PACK_ARG="${PLANE_PACK_ARG};${STORES_DIR_NVME1}/experts_nvme1.plpk"
+fi
 ENGINE_PORT="${PROMETHEVS_ENGINE_PORT:-8099}"
 PROXY_HOST="${PROMETHEVS_PROXY_HOST:-0.0.0.0}"
 PROXY_PORT="${PROMETHEVS_PROXY_PORT:-8100}"
@@ -26,8 +35,8 @@ echo "[promethevs] Loading ${MODEL_ID} from ${MODEL_DIR} (stores=${STORES_DIR}, 
 
 "${SERVER_BIN}" \
     --model-dir "${MODEL_DIR}" \
-    --b2-pack "${STORES_DIR}/experts.b2pk" \
-    --plane-pack "${STORES_DIR}/experts.plpk" \
+    --b2-pack "${B2_PACK_ARG}" \
+    --plane-pack "${PLANE_PACK_ARG}" \
     --codebook "${STORES_DIR}/plane_codebook.bin" \
     --engram-meta "${STORES_DIR}/engram_meta.bin" \
     --cache-gb "${CACHE_GB}" \

@@ -73,6 +73,7 @@ public:
     };
 
     struct PlaneIndexLoc {
+        int fd = -1;
         uint64_t offset = 0;
         uint64_t w1_bytes = 0;
         uint64_t w2_bytes = 0;
@@ -81,6 +82,7 @@ public:
 
     struct PlaneStore {
         int fd = -1;
+        std::vector<int> fds;
         std::unordered_map<uint32_t, PlaneIndexLoc> index;
         hv41pl::Codebook cb = hv41pl::default_codebook();
         std::unique_ptr<hv41pl::Tables> tables;
