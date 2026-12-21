@@ -48,6 +48,25 @@ public:
                     int M, int N, int K, float* out,
                     StreamKind stream = StreamKind::Lane0) override;
 
+    void linear_fp8_f32(const float* x,
+                        const uint8_t* w_q, const float* w_s,
+                        int M, int N, int K, float* out,
+                        StreamKind stream = StreamKind::Lane0) override;
+
+    void grouped_wo_a_fp8_f32(const float* x,
+                              const uint8_t* w_q, const float* w_s,
+                              int M, int G, int out_g, int in_g, float* out,
+                              StreamKind stream = StreamKind::Lane0) override;
+
+    void linear_f32(const float* x, const float* w,
+                    int M, int N, int K, float* out,
+                    StreamKind stream = StreamKind::Lane0) override;
+
+    void expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
+                                int M_tot, int D, int FF, float swiglu_limit,
+                                float* out_accum,
+                                StreamKind stream = StreamKind::Lane0) override;
+
     bool linear_fp8_wmma(const uint8_t* a_q, const float* a_s,
                          const uint8_t* w_q, const float* w_s,
                          int M, int N, int K, float* out,
@@ -126,10 +145,20 @@ private:
         std::size_t total_bytes = 0;
     };
 
+    struct DenseF32Entry {
+        void* d_w = nullptr;
+        std::size_t bytes = 0;
+        uint64_t sig = 0;
+        bool is_bf16 = false;
+    };
+
     bool get_or_upload_dense(const uint8_t* w_q, std::size_t wq_bytes,
                              const float* w_s, std::size_t ws_bytes,
                              void* hip_stream,
                              const uint8_t*& out_dq, const float*& out_ds);
+
+    bool get_or_upload_f32(const float* w, int N, int K, void* hip_stream,
+                           const void*& out_dw, bool& out_is_bf16);
 
     bool get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                           std::size_t s1, std::size_t s2, void* hip_stream,
@@ -144,6 +173,7 @@ private:
 
     std::mutex dense_mu_;
     std::unordered_map<const void*, DenseVramEntry> dense_cache_;
+    std::unordered_map<const void*, DenseF32Entry> dense_f32_cache_;
     std::size_t dense_used_bytes_ = 0;
     std::size_t dense_budget_bytes_ = 0;
 

@@ -228,6 +228,75 @@ AcquireResult ExpertCache::acquire(uint16_t layer, uint16_t expert,
     return {loaded, false, false};
 }
 
+void ExpertCache::prefetch_batch(uint16_t layer, const std::vector<uint16_t>& experts) {
+    if (experts.empty() || reader_ == nullptr) return;
+
+    struct PendingLoad {
+        uint32_t key;
+        Location loc;
+        uint8_t* buf;
+        std::shared_ptr<Inflight> inf;
+    };
+    std::vector<PendingLoad> pending;
+    pending.reserve(experts.size());
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint16_t eid : experts) {
+            const uint32_t key = make_key(layer, eid);
+            if (entries_.find(key) != entries_.end()) continue;
+            if (inflight_.find(key) != inflight_.end()) continue;
+            auto lit = locations_.find(key);
+            if (lit == locations_.end()) continue;
+            const size_t alloc_bytes = align_up_4k(lit->second.bytes);
+            auto* buf = static_cast<uint8_t*>(std::aligned_alloc(UringReader::kAlign, alloc_bytes));
+            if (!buf) continue;
+            auto inf = std::make_shared<Inflight>();
+            inflight_[key] = inf;
+            pending.push_back(PendingLoad{key, lit->second, buf, std::move(inf)});
+        }
+    }
+
+    if (pending.empty()) return;
+
+    std::vector<ReadOp> ops;
+    ops.reserve(pending.size());
+    for (const auto& p : pending) {
+        ops.push_back(ReadOp{p.loc.fd, p.loc.offset, p.buf, p.loc.bytes, -1});
+    }
+    const bool ok = reader_->read_batch(ops);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& p : pending) {
+        if (ok) {
+            stats_.io_reads += 1;
+            stats_.bytes_read += p.loc.bytes;
+            evict_for_locked(p.loc.bytes);
+
+            auto entry = std::make_unique<ExpertEntry>();
+            entry->key = p.key;
+            entry->data = p.buf;
+            entry->bytes = p.loc.bytes;
+            entry->dc32_score = 1;
+            entry->pin_count = 0;
+            entry->is_b2 = p.loc.is_b2;
+
+            auto git = gpu_slots_.find(p.key);
+            entry->gpu_slot = (git != gpu_slots_.end()) ? git->second : -1;
+
+            used_bytes_ += p.loc.bytes;
+            entries_[p.key] = std::move(entry);
+            p.inf->ok = true;
+        } else {
+            std::free(p.buf);
+            p.inf->ok = false;
+        }
+        p.inf->done = true;
+        p.inf->cv.notify_all();
+        inflight_.erase(p.key);
+    }
+}
+
 void ExpertCache::release(const ExpertEntry* entry) {
     if (entry == nullptr) return;
     std::lock_guard<std::mutex> lk(mu_);

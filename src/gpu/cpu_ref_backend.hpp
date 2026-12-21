@@ -26,6 +26,25 @@ public:
                     int M, int N, int K, float* out,
                     StreamKind stream = StreamKind::Lane0) override;
 
+    void linear_fp8_f32(const float* x,
+                        const uint8_t* w_q, const float* w_s,
+                        int M, int N, int K, float* out,
+                        StreamKind stream = StreamKind::Lane0) override;
+
+    void grouped_wo_a_fp8_f32(const float* x,
+                              const uint8_t* w_q, const float* w_s,
+                              int M, int G, int out_g, int in_g, float* out,
+                              StreamKind stream = StreamKind::Lane0) override;
+
+    void linear_f32(const float* x, const float* w,
+                    int M, int N, int K, float* out,
+                    StreamKind stream = StreamKind::Lane0) override;
+
+    void expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
+                                int M_tot, int D, int FF, float swiglu_limit,
+                                float* out_accum,
+                                StreamKind stream = StreamKind::Lane0) override;
+
     void expert_fp4_swiglu(const float* x, int M, int D, int FF,
                            const uint8_t* w1_c, const uint8_t* w1_s,
                            const uint8_t* w2_c, const uint8_t* w2_s,

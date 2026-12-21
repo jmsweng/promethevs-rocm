@@ -240,6 +240,79 @@ void CpuRefBackend::linear_fp8(const uint8_t* a_q, const float* a_s,
     }
 }
 
+void CpuRefBackend::linear_fp8_f32(const float* x,
+                                   const uint8_t* w_q, const float* w_s,
+                                   int M, int N, int K, float* out,
+                                   StreamKind stream) {
+    std::vector<uint8_t> a_q(static_cast<std::size_t>(M) * K);
+    std::vector<float> a_s(static_cast<std::size_t>(M) * (K / 32));
+    act_quant_fp8(x, M, K, a_q.data(), a_s.data());
+    linear_fp8(a_q.data(), a_s.data(), w_q, w_s, M, N, K, out, stream);
+}
+
+void CpuRefBackend::grouped_wo_a_fp8_f32(const float* x,
+                                         const uint8_t* w_q, const float* w_s,
+                                         int M, int G, int out_g, int in_g, float* out,
+                                         StreamKind stream) {
+    const int total_in = G * in_g;
+    const int total_out = G * out_g;
+    std::vector<float> x_g(static_cast<std::size_t>(M) * in_g);
+    std::vector<float> y_g(static_cast<std::size_t>(M) * out_g);
+    const std::size_t wq_stride = static_cast<std::size_t>(out_g) * in_g;
+    const std::size_t ws_stride = ((static_cast<std::size_t>(out_g) + 31) / 32) * (in_g / 32);
+    for (int g = 0; g < G; ++g) {
+        for (int m = 0; m < M; ++m) {
+            std::copy_n(x + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g,
+                        in_g, x_g.data() + static_cast<std::size_t>(m) * in_g);
+        }
+        linear_fp8_f32(x_g.data(),
+                       w_q + static_cast<std::size_t>(g) * wq_stride,
+                       w_s + static_cast<std::size_t>(g) * ws_stride,
+                       M, out_g, in_g, y_g.data(), stream);
+        for (int m = 0; m < M; ++m) {
+            std::copy_n(y_g.data() + static_cast<std::size_t>(m) * out_g,
+                        out_g, out + static_cast<std::size_t>(m) * total_out + static_cast<std::size_t>(g) * out_g);
+        }
+    }
+}
+
+void CpuRefBackend::linear_f32(const float* x, const float* w,
+                               int M, int N, int K, float* out,
+                               StreamKind stream) {
+    (void)stream;
+#pragma omp parallel for schedule(static) if (static_cast<long long>(M) * N >= 1024)
+    for (int n = 0; n < N; ++n) {
+        const float* wn = w + static_cast<std::size_t>(n) * K;
+        for (int m = 0; m < M; ++m) {
+            const float* am = x + static_cast<std::size_t>(m) * K;
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                acc += am[k] * wn[k];
+            }
+            out[static_cast<std::size_t>(m) * N + n] = acc;
+        }
+    }
+}
+
+void CpuRefBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
+                                           int M_tot, int D, int FF, float swiglu_limit,
+                                           float* out_accum, StreamKind stream) {
+    (void)M_tot;
+    std::vector<float> tmp;
+    for (int t = 0; t < n_tasks; ++t) {
+        const auto& tk = tasks[t];
+        if (tk.M_e <= 0) continue;
+        tmp.resize(static_cast<std::size_t>(tk.M_e) * D);
+        expert_b2_swiglu(tk.x, tk.M_e, D, FF, tk.b2_w1, tk.b2_w2, tk.b2_w3,
+                         tk.route_w, swiglu_limit, tmp.data(), stream);
+        for (int i = 0; i < tk.M_e; ++i) {
+            float* dst = out_accum + static_cast<std::size_t>(tk.tok_ids[i]) * D;
+            const float* src = tmp.data() + static_cast<std::size_t>(i) * D;
+            for (int d = 0; d < D; ++d) dst[d] += src[d];
+        }
+    }
+}
+
 void CpuRefBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                       const uint8_t* w1_c, const uint8_t* w1_s,
                                       const uint8_t* w2_c, const uint8_t* w2_s,

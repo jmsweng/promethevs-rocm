@@ -82,8 +82,8 @@ __global__ void fp4_act_quant_inplace_kernel(float* __restrict__ x, int M, int K
 }
 
 // ---------------------------------------------------------------------------
-// 3. linear_fp8: strict K-block order, batch-invariant decode kernel.
-//    Grid: (N, M), Block: 32 threads.
+// 3. linear_fp8: strict K-block order, 4 warps = 4 output rows per block.
+//    Grid: ((N+3)/4, M), Block: 128 threads (4 wave32s).
 // ---------------------------------------------------------------------------
 __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
                                   const float* __restrict__ a_s,
@@ -91,11 +91,12 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
                                   const float* __restrict__ w_s,
                                   int M, int N, int K,
                                   float* __restrict__ out) {
-    const int n = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp_id;
     const int m = blockIdx.y;
     if (m >= M || n >= N) return;
 
-    const int tid = threadIdx.x;
     const int kb_cnt = K / 32;
     const uint8_t* am = a_q + static_cast<std::size_t>(m) * K;
     const float* asm_ = a_s + static_cast<std::size_t>(m) * kb_cnt;
@@ -104,16 +105,134 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
 
     float acc = 0.0f;
     for (int kb = 0; kb < kb_cnt; ++kb) {
-        const int k_idx = kb * 32 + tid;
+        const int k_idx = kb * 32 + lane;
         float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
         for (int offset = 16; offset > 0; offset >>= 1) {
             p += __shfl_down(p, offset, 32);
         }
-        if (tid == 0) {
+        if (lane == 0) {
             acc += p * asm_[kb] * wsn[kb];
         }
     }
-    if (tid == 0) {
+    if (lane == 0) {
+        out[static_cast<std::size_t>(m) * N + n] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3c. grouped_wo_a_fp8: all G groups in one kernel launch (4 rows per block).
+//     a_q: [M, G*in_g], a_s: [M, G*(in_g/32)], w_q: [G*out_g, in_g],
+//     w_s: [G*((out_g+31)/32), in_g/32], out: [M, G*out_g].
+// ---------------------------------------------------------------------------
+__global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
+                                        const float* __restrict__ a_s,
+                                        const uint8_t* __restrict__ w_q,
+                                        const float* __restrict__ w_s,
+                                        int M, int G, int out_g, int in_g,
+                                        float* __restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_tot = blockIdx.x * 4 + warp_id;
+    const int m = blockIdx.y;
+    const int total_out = G * out_g;
+    if (m >= M || n_tot >= total_out) return;
+
+    const int g = n_tot / out_g;
+    const int n_local = n_tot - g * out_g;
+    const int kb_cnt = in_g / 32;
+    const int nb_g = (out_g + 31) / 32;
+    const int total_in = G * in_g;
+    const int total_kb = G * kb_cnt;
+
+    const uint8_t* am = a_q + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g;
+    const float* asm_ = a_s + static_cast<std::size_t>(m) * total_kb + static_cast<std::size_t>(g) * kb_cnt;
+    const uint8_t* wn = w_q + static_cast<std::size_t>(n_tot) * in_g;
+    const float* wsn = w_s + (static_cast<std::size_t>(g) * nb_g + static_cast<std::size_t>(n_local / 32)) * kb_cnt;
+
+    float acc = 0.0f;
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        const int k_idx = kb * 32 + lane;
+        float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (lane == 0) {
+            acc += p * asm_[kb] * wsn[kb];
+        }
+    }
+    if (lane == 0) {
+        out[static_cast<std::size_t>(m) * total_out + n_tot] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3d. linear_f32 & linear_bf16: vectorized float4 / bf16x4 GEMV/GEMM.
+//     Grid: ((N+3)/4, M), Block: 128 threads (4 wave32s, 1 warp per output row).
+// ---------------------------------------------------------------------------
+__global__ void linear_f32_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  int M, int N, int K,
+                                  float* __restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp_id;
+    const int m = blockIdx.y;
+    if (m >= M || n >= N) return;
+
+    const float* xm = x + static_cast<std::size_t>(m) * K;
+    const float* wn = w + static_cast<std::size_t>(n) * K;
+    float acc = 0.0f;
+    const int k4 = K >> 2;
+    const float4* xm4 = reinterpret_cast<const float4*>(xm);
+    const float4* wn4 = reinterpret_cast<const float4*>(wn);
+    for (int i = lane; i < k4; i += 32) {
+        const float4 a = xm4[i];
+        const float4 b = wn4[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    for (int k = (k4 << 2) + lane; k < K; k += 32) {
+        acc += xm[k] * wn[k];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down(acc, offset, 32);
+    }
+    if (lane == 0) {
+        out[static_cast<std::size_t>(m) * N + n] = acc;
+    }
+}
+
+__global__ void linear_bf16_kernel(const float* __restrict__ x,
+                                   const uint16_t* __restrict__ w_bf16,
+                                   int M, int N, int K,
+                                   float* __restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp_id;
+    const int m = blockIdx.y;
+    if (m >= M || n >= N) return;
+
+    const float* xm = x + static_cast<std::size_t>(m) * K;
+    const uint16_t* wn = w_bf16 + static_cast<std::size_t>(n) * K;
+    float acc = 0.0f;
+    const int k4 = K >> 2;
+    const float4* xm4 = reinterpret_cast<const float4*>(xm);
+    const uint2* wn4 = reinterpret_cast<const uint2*>(wn);
+    for (int i = lane; i < k4; i += 32) {
+        const float4 a = xm4[i];
+        const uint2 raw = wn4[i];
+        const float b0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        const float b1 = __uint_as_float(raw.x & 0xFFFF0000u);
+        const float b2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        const float b3 = __uint_as_float(raw.y & 0xFFFF0000u);
+        acc += a.x * b0 + a.y * b1 + a.z * b2 + a.w * b3;
+    }
+    for (int k = (k4 << 2) + lane; k < K; k += 32) {
+        acc += xm[k] * __uint_as_float(static_cast<uint32_t>(wn[k]) << 16);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down(acc, offset, 32);
+    }
+    if (lane == 0) {
         out[static_cast<std::size_t>(m) * N + n] = acc;
     }
 }
@@ -274,7 +393,7 @@ __device__ __forceinline__ uint32_t extract_b2_rank(const uint8_t* mtile, int r)
 
 __device__ __forceinline__ float b2_row_dot_k(const float* __restrict__ xm,
                                               const uint8_t* __restrict__ b2_sec,
-                                              int N, int K, int row, int tid) {
+                                              int N, int K, int row, int lane) {
     const std::size_t ncb = static_cast<std::size_t>(K) / 32;
     const std::size_t nt = (static_cast<std::size_t>(N) / 8) * ncb;
     const uint8_t* codes_base = b2_sec;
@@ -282,23 +401,22 @@ __device__ __forceinline__ float b2_row_dot_k(const float* __restrict__ xm,
 
     const int rt = row >> 3;
     const int r = row & 7;
-    const int code_byte_idx = (tid >> 1) & 7;
-    const int code_shift = ((tid & 1) * 4) + ((tid >> 4) * 2);
+    const int bit_pos = (((lane >> 1) & 7) << 3) + ((lane & 1) << 2) + ((lane >> 4) << 1);
 
     float acc = 0.0f;
     for (std::size_t cb = 0; cb < ncb; ++cb) {
         const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
-        const uint8_t* c_row8 = codes_base + t * 64 + r * 8;
+        const uint64_t c64 = *reinterpret_cast<const uint64_t*>(codes_base + t * 64 + r * 8);
         const uint8_t* mtile = meta_base + t * 19;
         const uint32_t rank = extract_b2_rank(mtile, r);
-        const uint8_t level = (c_row8[code_byte_idx] >> code_shift) & 3u;
+        const uint8_t level = static_cast<uint8_t>((c64 >> bit_pos) & 3ULL);
         const int16_t w_int = d_b2_gv[rank][level];
 
-        float p = static_cast<float>(w_int) * xm[cb * 32 + tid];
+        float p = static_cast<float>(w_int) * xm[cb * 32 + lane];
         for (int offset = 16; offset > 0; offset >>= 1) {
             p += __shfl_down(p, offset, 32);
         }
-        if (tid == 0) {
+        if (lane == 0) {
             acc += p * e8m0_decode_dev(mtile[11 + r]);
         }
     }
@@ -310,15 +428,50 @@ __global__ void gate_up_swiglu_b2_kernel(const float* __restrict__ x, int M, int
                                          const uint8_t* __restrict__ b2_w3,
                                          float swiglu_limit,
                                          float* __restrict__ hidden) {
-    const int f = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int f = blockIdx.x * 4 + warp_id;
     const int m = blockIdx.y;
     if (m >= M || f >= FF) return;
 
-    const int tid = threadIdx.x;
+    const std::size_t ncb = static_cast<std::size_t>(D) / 32;
+    const std::size_t nt = (static_cast<std::size_t>(FF) / 8) * ncb;
+    const uint8_t* meta1 = b2_w1 + nt * 64;
+    const uint8_t* meta3 = b2_w3 + nt * 64;
+
+    const int rt = f >> 3;
+    const int r = f & 7;
+    const int bit_pos = (((lane >> 1) & 7) << 3) + ((lane & 1) << 2) + ((lane >> 4) << 1);
     const float* xm = x + static_cast<std::size_t>(m) * D;
-    float gf = b2_row_dot_k(xm, b2_w1, FF, D, f, tid);
-    float uf = b2_row_dot_k(xm, b2_w3, FF, D, f, tid);
-    if (tid == 0) {
+
+    float acc1 = 0.0f;
+    float acc3 = 0.0f;
+    for (std::size_t cb = 0; cb < ncb; ++cb) {
+        const std::size_t t = static_cast<std::size_t>(rt) * ncb + cb;
+        const float xv = xm[cb * 32 + lane];
+
+        const uint64_t c1 = *reinterpret_cast<const uint64_t*>(b2_w1 + t * 64 + r * 8);
+        const uint8_t* m1 = meta1 + t * 19;
+        const uint32_t rk1 = extract_b2_rank(m1, r);
+        float p1 = static_cast<float>(d_b2_gv[rk1][(c1 >> bit_pos) & 3ULL]) * xv;
+
+        const uint64_t c3 = *reinterpret_cast<const uint64_t*>(b2_w3 + t * 64 + r * 8);
+        const uint8_t* m3 = meta3 + t * 19;
+        const uint32_t rk3 = extract_b2_rank(m3, r);
+        float p3 = static_cast<float>(d_b2_gv[rk3][(c3 >> bit_pos) & 3ULL]) * xv;
+
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p1 += __shfl_down(p1, offset, 32);
+            p3 += __shfl_down(p3, offset, 32);
+        }
+        if (lane == 0) {
+            acc1 += p1 * e8m0_decode_dev(m1[11 + r]);
+            acc3 += p3 * e8m0_decode_dev(m3[11 + r]);
+        }
+    }
+    if (lane == 0) {
+        float gf = acc1 * 0.5f;
+        float uf = acc3 * 0.5f;
         if (swiglu_limit > 0.0f) {
             gf = fminf(gf, swiglu_limit);
             uf = fminf(fmaxf(uf, -swiglu_limit), swiglu_limit);
@@ -332,16 +485,37 @@ __global__ void down_proj_b2_kernel(const float* __restrict__ hidden, int M, int
                                     const uint8_t* __restrict__ b2_w2,
                                     const float* __restrict__ route_w,
                                     float* __restrict__ out) {
-    const int d = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + warp_id;
     const int m = blockIdx.y;
     if (m >= M || d >= D) return;
 
-    const int tid = threadIdx.x;
     const float* hm = hidden + static_cast<std::size_t>(m) * FF;
-    const float acc = b2_row_dot_k(hm, b2_w2, D, FF, d, tid);
-    if (tid == 0) {
+    const float acc = b2_row_dot_k(hm, b2_w2, D, FF, d, lane);
+    if (lane == 0) {
         const float rw = route_w ? route_w[m] : 1.0f;
         out[static_cast<std::size_t>(m) * D + d] = acc * rw;
+    }
+}
+
+__global__ void down_proj_b2_accum_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                          const uint8_t* __restrict__ b2_w2,
+                                          const float* __restrict__ route_w,
+                                          const int* __restrict__ tok_ids,
+                                          float* __restrict__ out_accum) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + warp_id;
+    const int m = blockIdx.y;
+    if (m >= M || d >= D) return;
+
+    const float* hm = hidden + static_cast<std::size_t>(m) * FF;
+    const float acc = b2_row_dot_k(hm, b2_w2, D, FF, d, lane);
+    if (lane == 0) {
+        const float rw = route_w ? route_w[m] : 1.0f;
+        const int tok = tok_ids[m];
+        out_accum[static_cast<std::size_t>(tok) * D + d] += acc * rw;
     }
 }
 
@@ -707,8 +881,27 @@ void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e
 
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
                        int M, int N, int K, float* out, hipStream_t stream) {
-    dim3 grid(N, M);
-    hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(32), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    dim3 grid((N + 3) / 4, M);
+    hipLaunchKernelGGL(linear_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, N, K, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_grouped_wo_a_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
+                             int M, int G, int out_g, int in_g, float* out, hipStream_t stream) {
+    dim3 grid((G * out_g + 3) / 4, M);
+    hipLaunchKernelGGL(grouped_wo_a_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, G, out_g, in_g, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_linear_f32(const float* x, const float* w, int M, int N, int K, float* out, hipStream_t stream) {
+    dim3 grid((N + 3) / 4, M);
+    hipLaunchKernelGGL(linear_f32_kernel, grid, dim3(128), 0, stream, x, w, M, N, K, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_linear_bf16(const float* x, const uint16_t* w_bf16, int M, int N, int K, float* out, hipStream_t stream) {
+    dim3 grid((N + 3) / 4, M);
+    hipLaunchKernelGGL(linear_bf16_kernel, grid, dim3(128), 0, stream, x, w_bf16, M, N, K, out);
     HIP_CHECK(hipGetLastError());
 }
 
@@ -738,11 +931,23 @@ void launch_expert_b2_swiglu(const float* x, int M, int D, int FF,
                              const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                              const float* route_w, float swiglu_limit,
                              float* hidden_scratch, float* out, hipStream_t stream) {
-    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3(FF, M), dim3(32), 0, stream,
+    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 3) / 4, M), dim3(128), 0, stream,
                        x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
     HIP_CHECK(hipGetLastError());
-    hipLaunchKernelGGL(down_proj_b2_kernel, dim3(D, M), dim3(32), 0, stream,
+    hipLaunchKernelGGL(down_proj_b2_kernel, dim3((D + 3) / 4, M), dim3(128), 0, stream,
                        hidden_scratch, M, D, FF, b2_w2, route_w, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_expert_b2_swiglu_accum(const float* x, int M, int D, int FF,
+                                   const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
+                                   const float* route_w, const int* tok_ids, float swiglu_limit,
+                                   float* hidden_scratch, float* out_accum, hipStream_t stream) {
+    hipLaunchKernelGGL(gate_up_swiglu_b2_kernel, dim3((FF + 3) / 4, M), dim3(128), 0, stream,
+                       x, M, D, FF, b2_w1, b2_w3, swiglu_limit, hidden_scratch);
+    HIP_CHECK(hipGetLastError());
+    hipLaunchKernelGGL(down_proj_b2_accum_kernel, dim3((D + 3) / 4, M), dim3(128), 0, stream,
+                       hidden_scratch, M, D, FF, b2_w2, route_w, tok_ids, out_accum);
     HIP_CHECK(hipGetLastError());
 }
 

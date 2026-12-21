@@ -72,6 +72,9 @@ public:
     AcquireResult acquire(uint16_t layer, uint16_t expert,
                           int rank_in_topk, bool allow_substitute);
 
+    // Parallel io_uring batch-load of all non-resident experts in `experts` for `layer`.
+    void prefetch_batch(uint16_t layer, const std::vector<uint16_t>& experts);
+
     void release(const ExpertEntry* entry);
 
     void set_gpu_slot(uint16_t layer, uint16_t expert, int32_t slot);

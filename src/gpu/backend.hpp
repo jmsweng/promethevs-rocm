@@ -53,6 +53,47 @@ public:
                             int M, int N, int K, float* out,
                             StreamKind stream = StreamKind::Lane0) = 0;
 
+    // Fused act_quant_fp8 + linear_fp8 directly from FP32 activations (default delegates).
+    virtual void linear_fp8_f32(const float* x,
+                                const uint8_t* w_q, const float* w_s,
+                                int M, int N, int K, float* out,
+                                StreamKind stream = StreamKind::Lane0) {
+        (void)x; (void)w_q; (void)w_s; (void)M; (void)N; (void)K; (void)out; (void)stream;
+    }
+
+    // Fused grouped wo_a FP8 projection across G groups: x[M, G*in_g] @ w[G*out_g, in_g]^T -> out[M, G*out_g].
+    virtual void grouped_wo_a_fp8_f32(const float* x,
+                                      const uint8_t* w_q, const float* w_s,
+                                      int M, int G, int out_g, int in_g, float* out,
+                                      StreamKind stream = StreamKind::Lane0) {
+        (void)x; (void)w_q; (void)w_s; (void)M; (void)G; (void)out_g; (void)in_g; (void)out; (void)stream;
+    }
+
+    // Dense FP32 linear projection: out[M, N] = x[M, K] @ w[N, K]^T (for lm_head, gate, hc_mixes).
+    virtual void linear_f32(const float* x, const float* w,
+                            int M, int N, int K, float* out,
+                            StreamKind stream = StreamKind::Lane0) {
+        (void)x; (void)w; (void)M; (void)N; (void)K; (void)out; (void)stream;
+    }
+
+    // Batched multi-expert b2 SwiGLU: accumulates K_exp experts directly into out[M_tot, D].
+    struct B2ExpertTask {
+        const uint8_t* b2_w1 = nullptr;
+        const uint8_t* b2_w2 = nullptr;
+        const uint8_t* b2_w3 = nullptr;
+        const float* x = nullptr;
+        const float* route_w = nullptr;
+        const int* tok_ids = nullptr;
+        int M_e = 0;
+    };
+    virtual void expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
+                                        int M_tot, int D, int FF, float swiglu_limit,
+                                        float* out_accum,
+                                        StreamKind stream = StreamKind::Lane0) {
+        (void)tasks; (void)n_tasks; (void)M_tot; (void)D; (void)FF; (void)swiglu_limit;
+        (void)out_accum; (void)stream;
+    }
+
     virtual void expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                    const uint8_t* w1_c, const uint8_t* w1_s,
                                    const uint8_t* w2_c, const uint8_t* w2_s,

@@ -865,12 +865,9 @@ void DeepSeekV41Model::init_synthetic_weights(uint64_t seed) {
 void DeepSeekV41Model::run_linear(const LinearFP8& w, const float* x, int M, float* out,
                                   gpu::StreamKind stream) const {
     if (!w.w_q.empty()) {
-        std::vector<uint8_t> a_q(static_cast<std::size_t>(M) * w.K);
-        std::vector<float> a_s(static_cast<std::size_t>(M) * (w.K / 32));
-        backend_->act_quant_fp8(x, M, w.K, a_q.data(), a_s.data());
-        backend_->linear_fp8(a_q.data(), a_s.data(), w.w_q.data(), w.w_s.data(), M, w.N, w.K, out, stream);
+        backend_->linear_fp8_f32(x, w.w_q.data(), w.w_s.data(), M, w.N, w.K, out, stream);
     } else if (!w.f32.empty()) {
-        matmul_f32_nt(x, w.f32.data(), M, w.N, w.K, out);
+        backend_->linear_f32(x, w.f32.data(), M, w.N, w.K, out, stream);
     }
 }
 
@@ -882,31 +879,8 @@ void DeepSeekV41Model::run_grouped_wo_a(const LinearFP8& wo_a, const float* x, i
     const int out_g = wo_out / G;
 
     if (!wo_a.w_q.empty()) {
-        std::vector<float> x_g(static_cast<std::size_t>(M) * in_g);
-        std::vector<uint8_t> a_q(static_cast<std::size_t>(M) * in_g);
-        std::vector<float> a_s(static_cast<std::size_t>(M) * (in_g / 32));
-        std::vector<float> y_g(static_cast<std::size_t>(M) * out_g);
-
-        const std::size_t wq_stride = static_cast<std::size_t>(out_g) * in_g;
-        const std::size_t ws_stride = ((static_cast<std::size_t>(out_g) + 31) / 32) * (in_g / 32);
-
-        for (int g = 0; g < G; ++g) {
-            for (int m = 0; m < M; ++m) {
-                std::memcpy(x_g.data() + static_cast<std::size_t>(m) * in_g,
-                            x + static_cast<std::size_t>(m) * (G * in_g) + static_cast<std::size_t>(g) * in_g,
-                            static_cast<std::size_t>(in_g) * sizeof(float));
-            }
-            backend_->act_quant_fp8(x_g.data(), M, in_g, a_q.data(), a_s.data());
-            backend_->linear_fp8(a_q.data(), a_s.data(),
-                                 wo_a.w_q.data() + static_cast<std::size_t>(g) * wq_stride,
-                                 wo_a.w_s.data() + static_cast<std::size_t>(g) * ws_stride,
-                                 M, out_g, in_g, y_g.data(), stream);
-            for (int m = 0; m < M; ++m) {
-                std::memcpy(out + static_cast<std::size_t>(m) * wo_out + static_cast<std::size_t>(g) * out_g,
-                            y_g.data() + static_cast<std::size_t>(m) * out_g,
-                            static_cast<std::size_t>(out_g) * sizeof(float));
-            }
-        }
+        backend_->grouped_wo_a_fp8_f32(x, wo_a.w_q.data(), wo_a.w_s.data(),
+                                       M, G, out_g, in_g, out, stream);
     } else if (!wo_a.f32.empty()) {
         for (int g = 0; g < G; ++g) {
             const float* wg = wo_a.f32.data() + static_cast<std::size_t>(g) * out_g * in_g;
@@ -1168,9 +1142,9 @@ void DeepSeekV41Model::run_hc_pre(const std::vector<float>& mix_w,
             const float rsqrt = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(flat_d)) + cfg_.norm_eps);
             for (int i = 0; i < flat_d; ++i) dst[i] = src[i] * rsqrt;
         }
-        matmul_f32_nt(h_norm.data(), mix_w.data(), N_tok, mix_rows, flat_d, mixes.data());
+        backend_->linear_f32(h_norm.data(), mix_w.data(), N_tok, mix_rows, flat_d, mixes.data(), stream);
     } else {
-        matmul_f32_nt(h, mix_w.data(), N_tok, mix_rows, hc * D, mixes.data());
+        backend_->linear_f32(h, mix_w.data(), N_tok, mix_rows, hc * D, mixes.data(), stream);
     }
 
     pre_out.resize(static_cast<std::size_t>(N_tok) * hc);
@@ -1612,7 +1586,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const int E = cfg_.n_routed_experts;
         const int K_act = cfg_.n_activated_experts;
         std::vector<float> router_logits(static_cast<std::size_t>(seqlen) * E);
-        matmul_f32_nt(norm_buf.data(), lw.gate_w.data(), seqlen, E, D, router_logits.data());
+        backend_->linear_f32(norm_buf.data(), lw.gate_w.data(), seqlen, E, D, router_logits.data(), stream);
 
         std::vector<float> route_w(static_cast<std::size_t>(seqlen) * K_act);
         std::vector<int32_t> route_idx(static_cast<std::size_t>(seqlen) * K_act);
@@ -1641,6 +1615,79 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             }
         }
 
+        if (mode == ExecMode::Cheap && cache_ != nullptr && !exp_groups.empty()) {
+            // Parallel io_uring prefetch of all cold experts for this layer in one syscall.
+            std::vector<uint16_t> prefetch_eids;
+            prefetch_eids.reserve(exp_groups.size());
+            for (const auto& kv : exp_groups) {
+                prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
+            }
+            cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+
+            // Acquire all experts and dispatch them as one batched GPU call (1 sync per layer).
+            struct HeldTask {
+                const storage::ExpertEntry* entry = nullptr;
+                std::vector<float> x;
+                std::vector<float> rw;
+                std::vector<int> toks;
+            };
+            std::vector<HeldTask> held;
+            held.reserve(exp_groups.size());
+            std::vector<gpu::ComputeBackend::B2ExpertTask> tasks;
+            tasks.reserve(exp_groups.size());
+
+            for (const auto& kv : exp_groups) {
+                const int eid = kv.first;
+                const auto& grp = kv.second;
+                const int M_e = static_cast<int>(grp.size());
+                int min_rank = K_act;
+                for (int i = 0; i < M_e; ++i) {
+                    if (grp[static_cast<std::size_t>(i)].rank < min_rank) {
+                        min_rank = grp[static_cast<std::size_t>(i)].rank;
+                    }
+                }
+                auto acq = cache_->acquire(static_cast<uint16_t>(l),
+                                           static_cast<uint16_t>(eid),
+                                           min_rank, /*allow_substitute=*/false);
+                if (acq.entry && acq.entry->data && acq.entry->is_b2) {
+                    HeldTask ht;
+                    ht.entry = acq.entry;
+                    ht.x.resize(static_cast<std::size_t>(M_e) * D);
+                    ht.rw.resize(static_cast<std::size_t>(M_e));
+                    ht.toks.resize(static_cast<std::size_t>(M_e));
+                    for (int i = 0; i < M_e; ++i) {
+                        std::memcpy(ht.x.data() + static_cast<std::size_t>(i) * D,
+                                    norm_buf.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D,
+                                    static_cast<std::size_t>(D) * sizeof(float));
+                        ht.rw[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].rw;
+                        ht.toks[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].tok;
+                    }
+                    held.push_back(std::move(ht));
+                } else if (acq.entry) {
+                    cache_->release(acq.entry);
+                }
+            }
+            for (const auto& ht : held) {
+                const uint8_t* base = ht.entry->data;
+                gpu::ComputeBackend::B2ExpertTask tk;
+                tk.b2_w1 = base;
+                tk.b2_w2 = base + b2_w1_bytes_;
+                tk.b2_w3 = base + b2_w1_bytes_ + b2_w2_bytes_;
+                tk.x = ht.x.data();
+                tk.route_w = ht.rw.data();
+                tk.tok_ids = ht.toks.data();
+                tk.M_e = static_cast<int>(ht.toks.size());
+                tasks.push_back(tk);
+            }
+            if (!tasks.empty()) {
+                backend_->expert_b2_swiglu_batch(tasks.data(), static_cast<int>(tasks.size()),
+                                                 seqlen, D, FF, cfg_.swiglu_limit,
+                                                 sub_out.data(), stream);
+            }
+            for (const auto& ht : held) {
+                cache_->release(ht.entry);
+            }
+        } else {
         std::vector<uint8_t> rc1, rs1, rc2, rs2, rc3, rs3;
         std::vector<float> batch_x;
         std::vector<float> batch_rw;
@@ -1732,6 +1779,7 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                     }
                 }
             }
+        }
         }
 
         const auto te1 = clk::now();
