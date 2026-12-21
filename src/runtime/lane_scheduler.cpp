@@ -350,7 +350,7 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
         const MarginResult mr = compute_margin(leader().last_logits.data(), V, scf_cfg.margin_threshold);
         int32_t anchor_tok = mr.top1_id;
         if (mr.unsure) {
-            if (use_async_scf && cfg_.num_lanes <= 1) {
+            if (use_async_scf) {
                 if (!corrector_.has_pending()) {
                     corrector_.dispatch_async(leader(), pos, anchor_tok, mr.margin);
                 } else {
@@ -454,9 +454,26 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
 
         bool finished = false;
         bool aborted = false;
+        bool need_drain = false;
         const std::size_t mh_stride = batch_mh.empty()
                                           ? 0
                                           : batch_mh.size() / static_cast<std::size_t>(1 + K);
+
+        auto queue_or_emit = [&](int emit_pos, int32_t tok) -> bool {
+            if (use_async_scf && (!pending_emit.empty() || corrector_.has_pending())) {
+                pending_emit.push_back(PendingEmit{emit_pos, tok});
+                const int rem = max_tokens - (stats.generated_tokens + static_cast<int>(pending_emit.size()));
+                if ((eos_id >= 0 && tok == eos_id) || rem <= 0 || pending_emit.size() >= 16) {
+                    need_drain = true;
+                }
+                return (eos_id >= 0 && tok == eos_id) || rem <= 0;
+            }
+            if (emit_token(tok)) {
+                hit_stop = true;
+                return true;
+            }
+            return false;
+        };
 
         for (int i = 0; i < K; ++i) {
             const int cur_p = pos + 1 + i;
@@ -466,33 +483,43 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
             int32_t cheap_tok = g_mr.top1_id;
 
             if (g_mr.unsure) {
-                // Build a snapshot of leader up to cur_p + 1 for corrector.
-                LaneContext snap;
-                snap.commit_range(leader(), 0, cur_p + 1);
-                corrector_.dispatch_async(snap, cur_p, cheap_tok, g_mr.margin);
-                const CorrResult cr = corrector_.wait_pending();
-                stats.timers.corr_s += cr.elapsed_s;
-                if (record_audit) {
-                    stats.audit_log.push_back(cr);
-                }
-                if (cr.outcome == CorrOutcome::Agreed) {
-                    stats.timers.agreed++;
-                } else if (cr.outcome == CorrOutcome::NearTieKept) {
-                    stats.timers.near_ties_kept++;
-                } else if (cr.outcome == CorrOutcome::Overturned) {
-                    stats.timers.overturns++;
-                    cheap_tok = cr.exact_tok;
-                    // Restore K=2 exact rows into leader and abort remaining guesses.
-                    leader().commit_range(corrector_.scfx(), 0, cur_p + 1);
-                    token_history_ = leader().tokens;
-                    sync_lanes_from_leader();
-
-                    finished = emit_token(cheap_tok);
-                    if (!finished) {
-                        eval_single_cheap(cheap_tok, cur_p + 1);
+                if (use_async_scf) {
+                    if (!corrector_.has_pending()) {
+                        LaneContext snap;
+                        snap.commit_range(leader(), 0, cur_p + 1);
+                        corrector_.dispatch_async(snap, cur_p, cheap_tok, g_mr.margin);
+                    } else {
+                        unsure_queue.push_back(PendingUnsure{cur_p, cheap_tok, g_mr.margin});
                     }
-                    aborted = true;
-                    break;
+                } else {
+                    // Build a snapshot of leader up to cur_p + 1 for corrector.
+                    LaneContext snap;
+                    snap.commit_range(leader(), 0, cur_p + 1);
+                    corrector_.dispatch_async(snap, cur_p, cheap_tok, g_mr.margin);
+                    const CorrResult cr = corrector_.wait_pending();
+                    stats.timers.corr_s += cr.elapsed_s;
+                    if (record_audit) {
+                        stats.audit_log.push_back(cr);
+                    }
+                    if (cr.outcome == CorrOutcome::Agreed) {
+                        stats.timers.agreed++;
+                    } else if (cr.outcome == CorrOutcome::NearTieKept) {
+                        stats.timers.near_ties_kept++;
+                    } else if (cr.outcome == CorrOutcome::Overturned) {
+                        stats.timers.overturns++;
+                        cheap_tok = cr.exact_tok;
+                        // Restore K=2 exact rows into leader and abort remaining guesses.
+                        leader().commit_range(corrector_.scfx(), 0, cur_p + 1);
+                        token_history_ = leader().tokens;
+                        sync_lanes_from_leader();
+
+                        finished = emit_token(cheap_tok);
+                        if (!finished) {
+                            eval_single_cheap(cheap_tok, cur_p + 1);
+                        }
+                        aborted = true;
+                        break;
+                    }
                 }
             }
 
@@ -500,18 +527,30 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
                 stats.timers.guesses_accepted++;
                 leader().tokens.push_back(cheap_tok);
                 token_history_.push_back(cheap_tok);
-                finished = emit_token(cheap_tok);
-                if (finished) {
+                const bool stop_spec = queue_or_emit(cur_p, cheap_tok);
+                if (stop_spec) {
                     leader().rewind(cur_p + 2);
+                    token_history_ = leader().tokens;
+                    if (!use_async_scf || !corrector_.has_pending()) {
+                        finished = true;
+                    } else {
+                        need_drain = true;
+                    }
                     aborted = true;
                     break;
                 }
             } else {
-                // Guess rejected: rewind leader to cur_p + 1, emit cheap_tok, advance 1 cheap step.
+                // Guess rejected: rewind leader to cur_p + 1, emit/queue cheap_tok, advance 1 cheap step.
                 leader().rewind(cur_p + 1);
                 token_history_ = leader().tokens;
-                finished = emit_token(cheap_tok);
-                if (!finished) {
+                const bool stop_spec = queue_or_emit(cur_p, cheap_tok);
+                if (stop_spec) {
+                    if (!use_async_scf || !corrector_.has_pending()) {
+                        finished = true;
+                    } else {
+                        need_drain = true;
+                    }
+                } else {
                     eval_single_cheap(cheap_tok, cur_p + 1);
                 }
                 aborted = true;
@@ -521,6 +560,19 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
 
         if (finished) {
             break;
+        }
+
+        if (use_async_scf && need_drain) {
+            bool overturned = false;
+            while (!hit_stop && corrector_.has_pending()) {
+                if (drain_corr(/*blocking=*/true)) {
+                    overturned = true;
+                    break;
+                }
+            }
+            if (hit_stop) break;
+            if (overturned) continue;
+            if (stats.generated_tokens + static_cast<int>(pending_emit.size()) >= max_tokens) break;
         }
 
         if (!aborted) {
@@ -540,9 +592,12 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
         }
     }
 
-    // Ensure any background SCF job is cleanly completed before returning.
-    while (corrector_.has_pending()) {
-        (void)corrector_.wait_pending();
+    // Ensure any background SCF job and queued tokens are cleanly drained before returning.
+    while (!hit_stop && corrector_.has_pending()) {
+        (void)drain_corr(/*blocking=*/true);
+    }
+    if (!hit_stop && !pending_emit.empty()) {
+        (void)flush_pending_up_to(std::numeric_limits<int>::max());
     }
 
     const auto t_dec1 = std::chrono::steady_clock::now();
