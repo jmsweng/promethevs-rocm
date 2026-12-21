@@ -1349,9 +1349,12 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
 
         backend_->rmsnorm(h_in.data(), lw.attn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
 
+        const auto tq0 = clk::now();
         run_linear(lw.wq_a, norm_buf.data(), seqlen, q_a.data(), stream);
         backend_->rmsnorm(q_a.data(), lw.q_norm.data(), seqlen, cfg_.q_lora_rank, cfg_.norm_eps, q_a.data(), stream);
+        const auto tq1 = clk::now();
         run_linear(lw.wq_b, q_a.data(), seqlen, q.data(), stream);
+        const auto tq2 = clk::now();
 
         const int cr = (l < static_cast<int>(cfg_.compress_ratios.size())) ? cfg_.compress_ratios[l] : 0;
         const float* cos_tbl = (cr > 0) ? comp_rope_cos_.data() : rope_cos_.data();
@@ -1577,9 +1580,20 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                 1, seqlen, H, RD, HD, true, stream);
         }
 
+        const auto to0 = clk::now();
         o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
         run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
+        const auto to1 = clk::now();
         run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+        const auto to2 = clk::now();
+        if (do_prof && l == 0 && seqlen == 1) {
+            std::fprintf(stderr, "[prof-attn L=0] wqa=%.2f wqb=%.2f kv+sa=%.2f woa=%.2f wob=%.2f\n",
+                         std::chrono::duration<double, std::milli>(tq1 - tq0).count(),
+                         std::chrono::duration<double, std::milli>(tq2 - tq1).count(),
+                         std::chrono::duration<double, std::milli>(to0 - tq2).count(),
+                         std::chrono::duration<double, std::milli>(to1 - to0).count(),
+                         std::chrono::duration<double, std::milli>(to2 - to1).count());
+        }
 
         std::vector<float> attn_pre_saved;
         if (cfg_.v41_1214_exact) {

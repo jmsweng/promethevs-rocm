@@ -161,6 +161,44 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
 //     a_q: [M, G*in_g], a_s: [M, G*(in_g/32)], w_q: [G*out_g, in_g],
 //     w_s: [G*((out_g+31)/32), in_g/32], out: [M, G*out_g].
 // ---------------------------------------------------------------------------
+__global__ void grouped_wo_a_fp8_m1_kernel(const uint8_t* __restrict__ a_q,
+                                           const float* __restrict__ a_s,
+                                           const uint8_t* __restrict__ w_q,
+                                           const float* __restrict__ w_s,
+                                           int G, int out_g, int in_g,
+                                           float* __restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_tot = blockIdx.x * 4 + warp_id;
+    const int total_out = G * out_g;
+    if (n_tot >= total_out) return;
+
+    const int g = n_tot / out_g;
+    const int n_local = n_tot - g * out_g;
+    const int kb_cnt = in_g / 32;
+    const int nb_g = (out_g + 31) / 32;
+
+    const uint8_t* am = a_q + static_cast<std::size_t>(g) * in_g;
+    const float* asm_ = a_s + static_cast<std::size_t>(g) * kb_cnt;
+    const uint8_t* wn = w_q + static_cast<std::size_t>(n_tot) * in_g;
+    const float* wsn = w_s + (static_cast<std::size_t>(g) * nb_g + static_cast<std::size_t>(n_local / 32)) * kb_cnt;
+
+    float acc = 0.0f;
+    for (int kb = 0; kb < kb_cnt; ++kb) {
+        const int k_idx = kb * 32 + lane;
+        float p = e4m3_decode_dev(am[k_idx]) * e4m3_decode_dev(wn[k_idx]);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            p += __shfl_down(p, offset, 32);
+        }
+        if (lane == 0) {
+            acc += p * asm_[kb] * wsn[kb];
+        }
+    }
+    if (lane == 0) {
+        out[n_tot] = acc;
+    }
+}
+
 __global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
                                         const float* __restrict__ a_s,
                                         const uint8_t* __restrict__ w_q,
@@ -993,8 +1031,13 @@ void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q,
 
 void launch_grouped_wo_a_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
                              int M, int G, int out_g, int in_g, float* out, hipStream_t stream) {
-    dim3 grid((G * out_g + 3) / 4, (M + 7) / 8);
-    hipLaunchKernelGGL(grouped_wo_a_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, G, out_g, in_g, out);
+    if (M == 1) {
+        hipLaunchKernelGGL(grouped_wo_a_fp8_m1_kernel, dim3((G * out_g + 3) / 4), dim3(128), 0, stream,
+                           a_q, a_s, w_q, w_s, G, out_g, in_g, out);
+    } else {
+        dim3 grid((G * out_g + 3) / 4, (M + 7) / 8);
+        hipLaunchKernelGGL(grouped_wo_a_fp8_kernel, grid, dim3(128), 0, stream, a_q, a_s, w_q, w_s, M, G, out_g, in_g, out);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
