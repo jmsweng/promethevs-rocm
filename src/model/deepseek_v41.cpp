@@ -1706,6 +1706,101 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
             for (const auto& ht : held) {
                 cache_->release(ht.entry);
             }
+        } else if (mode == ExecMode::Exact && cache_ != nullptr && plane_store_ != nullptr && !exp_groups.empty()) {
+            // Parallel SCF exact path: batch-prefetch b2, then read & restore all active plpk experts in parallel.
+            std::vector<uint16_t> prefetch_eids;
+            prefetch_eids.reserve(exp_groups.size());
+            for (const auto& kv : exp_groups) {
+                prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
+            }
+            cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+
+            struct ExactTask {
+                int eid = 0;
+                const std::vector<TokAssign>* grp = nullptr;
+                const storage::ExpertEntry* entry = nullptr;
+                std::vector<uint8_t> c1, s1, c2, s2, c3, s3;
+                bool ok = false;
+            };
+            std::vector<ExactTask> etasks;
+            etasks.reserve(exp_groups.size());
+            for (const auto& kv : exp_groups) {
+                ExactTask et;
+                et.eid = kv.first;
+                et.grp = &kv.second;
+                int min_rank = K_act;
+                for (const auto& ta : kv.second) {
+                    if (ta.rank < min_rank) min_rank = ta.rank;
+                }
+                auto acq = cache_->acquire(static_cast<uint16_t>(l),
+                                           static_cast<uint16_t>(et.eid),
+                                           min_rank, /*allow_substitute=*/false);
+                et.entry = acq.entry;
+                etasks.push_back(std::move(et));
+            }
+
+            const uint32_t uD = static_cast<uint32_t>(D);
+            const uint32_t uFF = static_cast<uint32_t>(FF);
+            const int n_et = static_cast<int>(etasks.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_et > 1)
+#endif
+            for (int ti = 0; ti < n_et; ++ti) {
+                auto& et = etasks[static_cast<std::size_t>(ti)];
+                if (!et.entry || !et.entry->data || !et.entry->is_b2) continue;
+                const uint32_t key = storage::make_key(static_cast<uint16_t>(l), static_cast<uint16_t>(et.eid));
+                auto pit = plane_store_->index.find(key);
+                if (pit == plane_store_->index.end()) continue;
+                const auto& loc = pit->second;
+                const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
+                std::vector<uint8_t> pl_buf(total);
+                if (!pl_disk::pread_all(plane_store_->fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+                    continue;
+                }
+                et.c1.resize(static_cast<std::size_t>(uFF) * (uD / 2));
+                et.s1.resize(static_cast<std::size_t>(uFF) * (uD / 32));
+                et.c2.resize(static_cast<std::size_t>(uD) * (uFF / 2));
+                et.s2.resize(static_cast<std::size_t>(uD) * (uFF / 32));
+                et.c3.resize(static_cast<std::size_t>(uFF) * (uD / 2));
+                et.s3.resize(static_cast<std::size_t>(uFF) * (uD / 32));
+                const uint8_t* b2_rec = et.entry->data;
+                const uint8_t* b2secs[3] = {b2_rec, b2_rec + b2_w1_bytes_, b2_rec + b2_w1_bytes_ + b2_w2_bytes_};
+                const uint8_t* plsecs[3] = {pl_buf.data(), pl_buf.data() + loc.w1_bytes, pl_buf.data() + loc.w1_bytes + loc.w2_bytes};
+                const uint32_t Ns[3] = {uFF, uD, uFF};
+                const uint32_t Ks[3] = {uD, uFF, uD};
+                uint8_t* codes[3] = {et.c1.data(), et.c2.data(), et.c3.data()};
+                uint8_t* scales[3] = {et.s1.data(), et.s2.data(), et.s3.data()};
+                et.ok = (hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 1, false,
+                                                &plane_store_->cb, plane_store_->tables.get()) == 0);
+            }
+
+            std::vector<float> batch_x, batch_rw, batch_out;
+            for (const auto& et : etasks) {
+                if (et.ok) {
+                    const auto& grp = *et.grp;
+                    const int M_e = static_cast<int>(grp.size());
+                    batch_x.resize(static_cast<std::size_t>(M_e) * D);
+                    batch_rw.resize(static_cast<std::size_t>(M_e));
+                    batch_out.resize(static_cast<std::size_t>(M_e) * D);
+                    for (int i = 0; i < M_e; ++i) {
+                        std::memcpy(batch_x.data() + static_cast<std::size_t>(i) * D,
+                                    norm_buf.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D,
+                                    static_cast<std::size_t>(D) * sizeof(float));
+                        batch_rw[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].rw;
+                    }
+                    backend_->expert_fp4_swiglu(batch_x.data(), M_e, D, FF,
+                                                et.c1.data(), et.s1.data(),
+                                                et.c2.data(), et.s2.data(),
+                                                et.c3.data(), et.s3.data(),
+                                                batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
+                    for (int i = 0; i < M_e; ++i) {
+                        float* ot = sub_out.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D;
+                        const float* bi = batch_out.data() + static_cast<std::size_t>(i) * D;
+                        for (int d = 0; d < D; ++d) ot[d] += bi[d];
+                    }
+                }
+                if (et.entry) cache_->release(et.entry);
+            }
         } else {
         std::vector<uint8_t> rc1, rs1, rc2, rs2, rc3, rs3;
         std::vector<float> batch_x;

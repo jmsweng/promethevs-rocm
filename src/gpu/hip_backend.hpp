@@ -188,7 +188,8 @@ private:
 
     bool get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                           std::size_t s1, std::size_t s2, void* hip_stream,
-                          const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3);
+                          const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3,
+                          uint8_t* pinned_slot = nullptr);
 
     int device_id_ = 0;
     std::string device_name_;

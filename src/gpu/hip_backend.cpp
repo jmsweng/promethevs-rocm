@@ -20,6 +20,7 @@ namespace promethevs::gpu {
 
 namespace hip_kernels {
 void upload_b2_gv_lut(const int16_t* gv_host, std::size_t bytes);
+void upload_fp_luts(const float* e4m3_host, const float* e8m0_host);
 void launch_act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out, hipStream_t stream);
 void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale, hipStream_t stream);
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
@@ -148,6 +149,7 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     }
 
     hip_kernels::upload_b2_gv_lut(&hv41b2::g_subsets.gv[0][0], sizeof(hv41b2::g_subsets.gv));
+    hip_kernels::upload_fp_luts(hv41rq::E4M3_TABLE.data(), hv41rq::E8M0_TABLE.data());
 
     // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 4 GiB headroom).
     const std::size_t free_b = free_vram_bytes();
@@ -396,7 +398,8 @@ bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
 
 bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                                   std::size_t s1, std::size_t s2, void* hip_stream,
-                                  const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3) {
+                                  const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3,
+                                  uint8_t* pinned_slot) {
     const std::size_t total = s1 + s2 + s1;
     if (total < std::size_t(1024) * 1024 || total > b2_budget_bytes_) {
         return false;
@@ -440,9 +443,18 @@ bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, co
     }
     auto* base = static_cast<uint8_t*>(d_mem);
     const hipStream_t st = as_hip_stream(hip_stream);
-    // Stage through pinned host memory for full PCIe Gen4 DMA bandwidth (~22 GB/s).
-    const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
-    {
+    if (pinned_slot != nullptr) {
+        // Caller owns a dedicated pinned slice for this transfer — zero mid-batch sync!
+        if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+            std::memcpy(pinned_slot, b2_w1, total);
+        } else {
+            std::memcpy(pinned_slot, b2_w1, s1);
+            std::memcpy(pinned_slot + s1, b2_w2, s2);
+            std::memcpy(pinned_slot + s1 + s2, b2_w3, s1);
+        }
+        HIP_CHECK(hipMemcpyAsync(base, pinned_slot, total, hipMemcpyHostToDevice, st));
+    } else {
+        const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
         std::lock_guard<std::mutex> plk(scratch_[copy_si].mu);
         void* pbuf = scratch_[copy_si].pinned_h2d.ensure(total);
         if (pbuf) {
@@ -1027,6 +1039,20 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
     auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(max_me) * FF * sizeof(float)));
     auto* d_toks = static_cast<int*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(max_me) * sizeof(int)));
 
+    const std::size_t b2_total = s1 + s2 + s1;
+    // Reserve up to 8 pinned slots (~92 MiB) so cold b2 uploads in a layer never mid-batch sync!
+    const int max_ring_slots = std::min(n_tasks, 8);
+    const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
+    std::unique_lock<std::mutex> plk(scratch_[copy_si].mu);
+    auto* ring_base = static_cast<uint8_t*>(
+        (b2_total >= std::size_t(1024) * 1024 && max_ring_slots > 0)
+            ? scratch_[copy_si].pinned_h2d.ensure(static_cast<std::size_t>(max_ring_slots) * b2_total)
+            : nullptr);
+    if (!ring_base) {
+        plk.unlock();
+    }
+
+    int ring_used = 0;
     for (int t = 0; t < n_tasks; ++t) {
         const auto& tk = tasks[t];
         if (tk.M_e <= 0) continue;
@@ -1037,7 +1063,15 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
         const uint8_t* d_w1 = nullptr;
         const uint8_t* d_w2 = nullptr;
         const uint8_t* d_w3 = nullptr;
-        if (!get_or_upload_b2(tk.b2_w1, tk.b2_w2, tk.b2_w3, s1, s2, streams_[si], d_w1, d_w2, d_w3)) {
+        uint8_t* pslot = nullptr;
+        if (ring_base) {
+            if (ring_used == max_ring_slots) {
+                HIP_CHECK(hipStreamSynchronize(st));
+                ring_used = 0;
+            }
+            pslot = ring_base + static_cast<std::size_t>(ring_used++) * b2_total;
+        }
+        if (!get_or_upload_b2(tk.b2_w1, tk.b2_w2, tk.b2_w3, s1, s2, streams_[si], d_w1, d_w2, d_w3, pslot)) {
             auto* t1 = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(s1));
             auto* t2 = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(s2));
             auto* t3 = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(s1));
