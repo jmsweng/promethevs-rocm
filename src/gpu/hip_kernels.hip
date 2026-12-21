@@ -150,6 +150,11 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
                                   const float* __restrict__ w_s,
                                   int M, int N, int K,
                                   float* __restrict__ out) {
+    __shared__ float s_e4m3[256];
+    s_e4m3[threadIdx.x] = d_e4m3_lut[threadIdx.x];
+    s_e4m3[threadIdx.x + 128] = d_e4m3_lut[threadIdx.x + 128];
+    __syncthreads();
+
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + warp_id;
@@ -157,28 +162,52 @@ __global__ void linear_fp8_kernel(const uint8_t* __restrict__ a_q,
     const int m_cnt = ((m0 + 8) <= M) ? 8 : (M - m0);
     if (m_cnt <= 0 || n >= N) return;
 
-    const int kb_cnt = K / 32;
-    const uint8_t* wn = w_q + static_cast<std::size_t>(n) * K;
-    const float* wsn = w_s + static_cast<std::size_t>(n / 32) * kb_cnt;
+    const int kb_cnt = K >> 5;
+    const int n_vec16 = K >> 4;
+    const uint4* wn16 = reinterpret_cast<const uint4*>(w_q + static_cast<std::size_t>(n) * K);
+    const float* wsn = w_s + static_cast<std::size_t>(n >> 5) * kb_cnt;
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int kb = 0; kb < kb_cnt; ++kb) {
-        const int k_idx = kb * 32 + lane;
-        const float wv = e4m3_decode_dev(wn[k_idx]);
+    for (int v = lane; v < n_vec16; v += 32) {
+        const uint4 wv = wn16[v];
+        const int kb = v >> 1;
         const float ws = wsn[kb];
+        const float wf[16] = {
+            s_e4m3[wv.x & 0xFFu], s_e4m3[(wv.x >> 8) & 0xFFu], s_e4m3[(wv.x >> 16) & 0xFFu], s_e4m3[wv.x >> 24],
+            s_e4m3[wv.y & 0xFFu], s_e4m3[(wv.y >> 8) & 0xFFu], s_e4m3[(wv.y >> 16) & 0xFFu], s_e4m3[wv.y >> 24],
+            s_e4m3[wv.z & 0xFFu], s_e4m3[(wv.z >> 8) & 0xFFu], s_e4m3[(wv.z >> 16) & 0xFFu], s_e4m3[wv.z >> 24],
+            s_e4m3[wv.w & 0xFFu], s_e4m3[(wv.w >> 8) & 0xFFu], s_e4m3[(wv.w >> 16) & 0xFFu], s_e4m3[wv.w >> 24],
+        };
         for (int mi = 0; mi < m_cnt; ++mi) {
             const int m = m0 + mi;
-            float p = e4m3_decode_dev(a_q[static_cast<std::size_t>(m) * K + k_idx]) * wv;
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                p += __shfl_down(p, offset, 32);
-            }
-            if (lane == 0) {
-                acc[mi] += p * a_s[static_cast<std::size_t>(m) * kb_cnt + kb] * ws;
-            }
+            const uint4* am16 = reinterpret_cast<const uint4*>(a_q + static_cast<std::size_t>(m) * K);
+            const uint4 av = am16[v];
+            float p = 0.0f;
+            p += s_e4m3[av.x & 0xFFu] * wf[0];
+            p += s_e4m3[(av.x >> 8) & 0xFFu] * wf[1];
+            p += s_e4m3[(av.x >> 16) & 0xFFu] * wf[2];
+            p += s_e4m3[av.x >> 24] * wf[3];
+            p += s_e4m3[av.y & 0xFFu] * wf[4];
+            p += s_e4m3[(av.y >> 8) & 0xFFu] * wf[5];
+            p += s_e4m3[(av.y >> 16) & 0xFFu] * wf[6];
+            p += s_e4m3[av.y >> 24] * wf[7];
+            p += s_e4m3[av.z & 0xFFu] * wf[8];
+            p += s_e4m3[(av.z >> 8) & 0xFFu] * wf[9];
+            p += s_e4m3[(av.z >> 16) & 0xFFu] * wf[10];
+            p += s_e4m3[av.z >> 24] * wf[11];
+            p += s_e4m3[av.w & 0xFFu] * wf[12];
+            p += s_e4m3[(av.w >> 8) & 0xFFu] * wf[13];
+            p += s_e4m3[(av.w >> 16) & 0xFFu] * wf[14];
+            p += s_e4m3[av.w >> 24] * wf[15];
+            acc[mi] += p * (a_s[static_cast<std::size_t>(m) * kb_cnt + kb] * ws);
         }
     }
-    if (lane == 0) {
-        for (int mi = 0; mi < m_cnt; ++mi) {
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[mi] += __shfl_down(acc[mi], offset, 32);
+        }
+        if (lane == 0) {
             out[static_cast<std::size_t>(m0 + mi) * N + n] = acc[mi];
         }
     }
@@ -251,6 +280,11 @@ __global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
                                         const float* __restrict__ w_s,
                                         int M, int G, int out_g, int in_g,
                                         float* __restrict__ out) {
+    __shared__ float s_e4m3[256];
+    s_e4m3[threadIdx.x] = d_e4m3_lut[threadIdx.x];
+    s_e4m3[threadIdx.x + 128] = d_e4m3_lut[threadIdx.x + 128];
+    __syncthreads();
+
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n_tot = blockIdx.x * 4 + warp_id;
@@ -261,34 +295,58 @@ __global__ void grouped_wo_a_fp8_kernel(const uint8_t* __restrict__ a_q,
 
     const int g = n_tot / out_g;
     const int n_local = n_tot - g * out_g;
-    const int kb_cnt = in_g / 32;
-    const int nb_g = (out_g + 31) / 32;
+    const int kb_cnt = in_g >> 5;
+    const int n_vec16 = in_g >> 4;
+    const int nb_g = (out_g + 31) >> 5;
     const int total_in = G * in_g;
     const int total_kb = G * kb_cnt;
 
-    const uint8_t* wn = w_q + static_cast<std::size_t>(n_tot) * in_g;
-    const float* wsn = w_s + (static_cast<std::size_t>(g) * nb_g + static_cast<std::size_t>(n_local / 32)) * kb_cnt;
+    const uint4* wn16 = reinterpret_cast<const uint4*>(w_q + static_cast<std::size_t>(n_tot) * in_g);
+    const float* wsn = w_s + (static_cast<std::size_t>(g) * nb_g + static_cast<std::size_t>(n_local >> 5)) * kb_cnt;
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int kb = 0; kb < kb_cnt; ++kb) {
-        const int k_idx = kb * 32 + lane;
-        const float wv = e4m3_decode_dev(wn[k_idx]);
+    for (int v = lane; v < n_vec16; v += 32) {
+        const uint4 wv = wn16[v];
+        const int kb = v >> 1;
         const float ws = wsn[kb];
+        const float wf[16] = {
+            s_e4m3[wv.x & 0xFFu], s_e4m3[(wv.x >> 8) & 0xFFu], s_e4m3[(wv.x >> 16) & 0xFFu], s_e4m3[wv.x >> 24],
+            s_e4m3[wv.y & 0xFFu], s_e4m3[(wv.y >> 8) & 0xFFu], s_e4m3[(wv.y >> 16) & 0xFFu], s_e4m3[wv.y >> 24],
+            s_e4m3[wv.z & 0xFFu], s_e4m3[(wv.z >> 8) & 0xFFu], s_e4m3[(wv.z >> 16) & 0xFFu], s_e4m3[wv.z >> 24],
+            s_e4m3[wv.w & 0xFFu], s_e4m3[(wv.w >> 8) & 0xFFu], s_e4m3[(wv.w >> 16) & 0xFFu], s_e4m3[wv.w >> 24],
+        };
         for (int mi = 0; mi < m_cnt; ++mi) {
             const int m = m0 + mi;
-            const uint8_t* am = a_q + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g;
+            const uint4* am16 = reinterpret_cast<const uint4*>(
+                a_q + static_cast<std::size_t>(m) * total_in + static_cast<std::size_t>(g) * in_g);
             const float* asm_ = a_s + static_cast<std::size_t>(m) * total_kb + static_cast<std::size_t>(g) * kb_cnt;
-            float p = e4m3_decode_dev(am[k_idx]) * wv;
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                p += __shfl_down(p, offset, 32);
-            }
-            if (lane == 0) {
-                acc[mi] += p * asm_[kb] * ws;
-            }
+            const uint4 av = am16[v];
+            float p = 0.0f;
+            p += s_e4m3[av.x & 0xFFu] * wf[0];
+            p += s_e4m3[(av.x >> 8) & 0xFFu] * wf[1];
+            p += s_e4m3[(av.x >> 16) & 0xFFu] * wf[2];
+            p += s_e4m3[av.x >> 24] * wf[3];
+            p += s_e4m3[av.y & 0xFFu] * wf[4];
+            p += s_e4m3[(av.y >> 8) & 0xFFu] * wf[5];
+            p += s_e4m3[(av.y >> 16) & 0xFFu] * wf[6];
+            p += s_e4m3[av.y >> 24] * wf[7];
+            p += s_e4m3[av.z & 0xFFu] * wf[8];
+            p += s_e4m3[(av.z >> 8) & 0xFFu] * wf[9];
+            p += s_e4m3[(av.z >> 16) & 0xFFu] * wf[10];
+            p += s_e4m3[av.z >> 24] * wf[11];
+            p += s_e4m3[av.w & 0xFFu] * wf[12];
+            p += s_e4m3[(av.w >> 8) & 0xFFu] * wf[13];
+            p += s_e4m3[(av.w >> 16) & 0xFFu] * wf[14];
+            p += s_e4m3[av.w >> 24] * wf[15];
+            acc[mi] += p * (asm_[kb] * ws);
         }
     }
-    if (lane == 0) {
-        for (int mi = 0; mi < m_cnt; ++mi) {
+    for (int mi = 0; mi < m_cnt; ++mi) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[mi] += __shfl_down(acc[mi], offset, 32);
+        }
+        if (lane == 0) {
             out[static_cast<std::size_t>(m0 + mi) * total_out + n_tot] = acc[mi];
         }
     }
@@ -478,17 +536,47 @@ __device__ __forceinline__ float fp4_row_dot_k(const float* __restrict__ xm,
                                                const uint8_t* __restrict__ w_c_row,
                                                const uint8_t* __restrict__ w_s_row,
                                                int kb_cnt, int tid) {
+    // K-block-per-lane, matching b2_dot32_block's exact summation order for bit-exact b2==fp4 equivalence.
+    const float4* xm4 = reinterpret_cast<const float4*>(xm);
+    const uint4* wc16 = reinterpret_cast<const uint4*>(w_c_row);
     float acc = 0.0f;
-    for (int kb = 0; kb < kb_cnt; ++kb) {
-        const uint8_t byte_val = w_c_row[kb * 16 + (tid >> 1)];
-        const uint8_t nib = (tid & 1) ? (byte_val >> 4) : (byte_val & 0xFu);
-        float p = e2m1_decode_dev(nib) * xm[kb * 32 + tid];
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            p += __shfl_down(p, offset, 32);
+    for (int kb = tid; kb < kb_cnt; kb += 32) {
+        const uint4 c = wc16[kb];
+        const float4* x4 = xm4 + static_cast<std::size_t>(kb) * 8;
+        float p = 0.0f;
+        {
+            const float4 a0 = x4[0], a4 = x4[4];
+            p += e2m1_decode_dev(c.x & 0xFu) * a0.x + e2m1_decode_dev((c.x >> 4) & 0xFu) * a0.y +
+                 e2m1_decode_dev((c.x >> 8) & 0xFu) * a0.z + e2m1_decode_dev((c.x >> 12) & 0xFu) * a0.w;
+            p += e2m1_decode_dev(c.z & 0xFu) * a4.x + e2m1_decode_dev((c.z >> 4) & 0xFu) * a4.y +
+                 e2m1_decode_dev((c.z >> 8) & 0xFu) * a4.z + e2m1_decode_dev((c.z >> 12) & 0xFu) * a4.w;
         }
-        if (tid == 0) {
-            acc += p * e8m0_decode_dev(w_s_row[kb]);
+        {
+            const float4 a1 = x4[1], a5 = x4[5];
+            p += e2m1_decode_dev((c.x >> 16) & 0xFu) * a1.x + e2m1_decode_dev((c.x >> 20) & 0xFu) * a1.y +
+                 e2m1_decode_dev((c.x >> 24) & 0xFu) * a1.z + e2m1_decode_dev((c.x >> 28) & 0xFu) * a1.w;
+            p += e2m1_decode_dev((c.z >> 16) & 0xFu) * a5.x + e2m1_decode_dev((c.z >> 20) & 0xFu) * a5.y +
+                 e2m1_decode_dev((c.z >> 24) & 0xFu) * a5.z + e2m1_decode_dev((c.z >> 28) & 0xFu) * a5.w;
         }
+        {
+            const float4 a2 = x4[2], a6 = x4[6];
+            p += e2m1_decode_dev(c.y & 0xFu) * a2.x + e2m1_decode_dev((c.y >> 4) & 0xFu) * a2.y +
+                 e2m1_decode_dev((c.y >> 8) & 0xFu) * a2.z + e2m1_decode_dev((c.y >> 12) & 0xFu) * a2.w;
+            p += e2m1_decode_dev(c.w & 0xFu) * a6.x + e2m1_decode_dev((c.w >> 4) & 0xFu) * a6.y +
+                 e2m1_decode_dev((c.w >> 8) & 0xFu) * a6.z + e2m1_decode_dev((c.w >> 12) & 0xFu) * a6.w;
+        }
+        {
+            const float4 a3 = x4[3], a7 = x4[7];
+            p += e2m1_decode_dev((c.y >> 16) & 0xFu) * a3.x + e2m1_decode_dev((c.y >> 20) & 0xFu) * a3.y +
+                 e2m1_decode_dev((c.y >> 24) & 0xFu) * a3.z + e2m1_decode_dev((c.y >> 28) & 0xFu) * a3.w;
+            p += e2m1_decode_dev((c.w >> 16) & 0xFu) * a7.x + e2m1_decode_dev((c.w >> 20) & 0xFu) * a7.y +
+                 e2m1_decode_dev((c.w >> 24) & 0xFu) * a7.z + e2m1_decode_dev((c.w >> 28) & 0xFu) * a7.w;
+        }
+        acc += p * d_e8m0_lut[w_s_row[kb]];
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down(acc, offset, 32);
     }
     return acc * 0.5f;
 }
