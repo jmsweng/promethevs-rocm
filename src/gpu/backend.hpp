@@ -126,6 +126,29 @@ public:
         return false;
     }
 
+    // Batched exact FP4 SwiGLU: streams pre-restored FP4 experts via pinned DMA ring into
+    // reusable GPU scratch (zero FP4 VRAM thrash, 1 sync/layer!) and accumulates into out_accum.
+    struct Fp4ExpertTask {
+        const uint8_t* w1_c = nullptr;
+        const uint8_t* w1_s = nullptr;
+        const uint8_t* w2_c = nullptr;
+        const uint8_t* w2_s = nullptr;
+        const uint8_t* w3_c = nullptr;
+        const uint8_t* w3_s = nullptr;
+        const float* x = nullptr;
+        const float* route_w = nullptr;
+        const int* tok_ids = nullptr;
+        int M_e = 0;
+    };
+    virtual bool expert_fp4_swiglu_batch(const Fp4ExpertTask* tasks, int n_tasks,
+                                         int M_tot, int D, int FF, float swiglu_limit,
+                                         float* out_accum,
+                                         StreamKind stream = StreamKind::Correction) {
+        (void)tasks; (void)n_tasks; (void)M_tot; (void)D; (void)FF; (void)swiglu_limit;
+        (void)out_accum; (void)stream;
+        return false;
+    }
+
     // Fused GPU-resident shared expert: w1(x), w3(x), SwiGLU, w2(h) in 1 sync.
     virtual void shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
                                           const uint8_t* w1_q, const float* w1_s,

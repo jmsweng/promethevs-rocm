@@ -74,6 +74,11 @@ public:
                                      float* out_accum,
                                      StreamKind stream = StreamKind::Correction) override;
 
+    bool expert_fp4_swiglu_batch(const Fp4ExpertTask* tasks, int n_tasks,
+                                 int M_tot, int D, int FF, float swiglu_limit,
+                                 float* out_accum,
+                                 StreamKind stream = StreamKind::Correction) override;
+
     // Direct GPU plv1 restore helper for unit/parity testing.
     bool restore_plv1_matrix_gpu(const uint8_t* b2sec, std::size_t b2_bytes,
                                  const uint8_t* plsec, std::size_t pl_bytes,

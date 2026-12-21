@@ -1398,6 +1398,88 @@ bool HipBackend::expert_b2_plv1_swiglu_batch(const B2Plv1ExpertTask* tasks, int 
     return true;
 }
 
+bool HipBackend::expert_fp4_swiglu_batch(const Fp4ExpertTask* tasks, int n_tasks,
+                                         int M_tot, int D, int FF, float swiglu_limit,
+                                         float* out_accum, StreamKind stream) {
+    if (n_tasks <= 0 || M_tot <= 0) return true;
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const std::size_t out_bytes = static_cast<std::size_t>(M_tot) * D * sizeof(float);
+    const std::size_t w1c_b = static_cast<std::size_t>(FF) * (D / 2);
+    const std::size_t w1s_b = static_cast<std::size_t>(FF) * (D / 32);
+    const std::size_t w2c_b = static_cast<std::size_t>(D) * (FF / 2);
+    const std::size_t w2s_b = static_cast<std::size_t>(D) * (FF / 32);
+    const std::size_t fp4_total = 2 * (w1c_b + w1s_b) + w2c_b + w2s_b;
+
+    int max_me = 1;
+    for (int t = 0; t < n_tasks; ++t) {
+        if (tasks[t].M_e > max_me) max_me = tasks[t].M_e;
+    }
+
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(max_me) * D * sizeof(float)));
+    auto* d_rw = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(max_me) * sizeof(float)));
+    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(max_me) * FF * sizeof(float)));
+    auto* d_out_accum = static_cast<float*>(scratch_[si].bufs[3].ensure(out_bytes));
+    auto* d_fp4 = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(fp4_total));
+    auto* d_toks = static_cast<int*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(max_me) * sizeof(int)));
+
+    HIP_CHECK(hipMemsetAsync(d_out_accum, 0, out_bytes, st));
+
+    const int ring_slots = std::min(n_tasks, 4);
+    auto* ring_base = static_cast<uint8_t*>(
+        (fp4_total >= 32768 && ring_slots > 0)
+            ? scratch_[si].pinned_h2d.ensure(static_cast<std::size_t>(ring_slots) * fp4_total)
+            : nullptr);
+    int ring_used = 0;
+
+    const uint8_t* d_w1c = d_fp4;
+    const uint8_t* d_w1s = d_w1c + w1c_b;
+    const uint8_t* d_w2c = d_w1s + w1s_b;
+    const uint8_t* d_w2s = d_w2c + w2c_b;
+    const uint8_t* d_w3c = d_w2s + w2s_b;
+    const uint8_t* d_w3s = d_w3c + w1c_b;
+
+    for (int t = 0; t < n_tasks; ++t) {
+        const auto& tk = tasks[t];
+        if (tk.M_e <= 0 || !tk.w1_c) continue;
+        if (ring_base) {
+            if (ring_used == ring_slots) {
+                HIP_CHECK(hipStreamSynchronize(st));
+                ring_used = 0;
+            }
+            uint8_t* pb = ring_base + static_cast<std::size_t>(ring_used++) * fp4_total;
+            std::size_t off = 0;
+            std::memcpy(pb + off, tk.w1_c, w1c_b); off += w1c_b;
+            std::memcpy(pb + off, tk.w1_s, w1s_b); off += w1s_b;
+            std::memcpy(pb + off, tk.w2_c, w2c_b); off += w2c_b;
+            std::memcpy(pb + off, tk.w2_s, w2s_b); off += w2s_b;
+            std::memcpy(pb + off, tk.w3_c, w1c_b); off += w1c_b;
+            std::memcpy(pb + off, tk.w3_s, w1s_b);
+            HIP_CHECK(hipMemcpyAsync(d_fp4, pb, fp4_total, hipMemcpyHostToDevice, st));
+        } else {
+            std::size_t off = 0;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w1_c, w1c_b, hipMemcpyHostToDevice, st)); off += w1c_b;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w1_s, w1s_b, hipMemcpyHostToDevice, st)); off += w1s_b;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w2_c, w2c_b, hipMemcpyHostToDevice, st)); off += w2c_b;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w2_s, w2s_b, hipMemcpyHostToDevice, st)); off += w2s_b;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w3_c, w1c_b, hipMemcpyHostToDevice, st)); off += w1c_b;
+            HIP_CHECK(hipMemcpyAsync(d_fp4 + off, tk.w3_s, w1s_b, hipMemcpyHostToDevice, st));
+        }
+        HIP_CHECK(hipMemcpyAsync(d_x, tk.x, static_cast<std::size_t>(tk.M_e) * D * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_rw, tk.route_w, static_cast<std::size_t>(tk.M_e) * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_toks, tk.tok_ids, static_cast<std::size_t>(tk.M_e) * sizeof(int), hipMemcpyHostToDevice, st));
+        hip_kernels::launch_expert_fp4_swiglu_accum(
+            d_x, tk.M_e, D, FF, d_w1c, d_w1s, d_w2c, d_w2s, d_w3c, d_w3s,
+            d_rw, d_toks, swiglu_limit, d_hidden, d_out_accum, st);
+    }
+
+    HIP_CHECK(hipMemcpyAsync(out_accum, d_out_accum, out_bytes, hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipStreamSynchronize(st));
+    return true;
+}
+
 void HipBackend::shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
                                           const uint8_t* w1_q, const float* w1_s,
                                           const uint8_t* w2_q, const float* w2_s,
