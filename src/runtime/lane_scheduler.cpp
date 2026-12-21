@@ -116,7 +116,7 @@ std::vector<int32_t> LaneScheduler::propose_guesses(int32_t anchor_token,
         model_->forward_draft(draft_state_,
                               anchor_token,
                               leader().last_main_hidden.empty() ? nullptr : leader().last_main_hidden.data(),
-                              draft_state_.dspark_pos,
+                              std::max(0, leader().state.seq_pos - 1),
                               model::ExecMode::Cheap,
                               gpu::StreamKind::Draft,
                               draft_toks,
@@ -227,6 +227,9 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
         leader().last_logits.assign(prefill_logits.begin() + static_cast<std::ptrdiff_t>(last_off),
                                     prefill_logits.begin() + static_cast<std::ptrdiff_t>(last_off + V));
         extract_last_main_hidden(prefill_mh, suffix_len, leader().last_main_hidden);
+        if (!prefill_mh.empty() && cfg_.num_lanes > 1) {
+            model_->seed_draft_kv(draft_state_, prefill_mh.data(), suffix_len, lcp, gpu::StreamKind::Draft);
+        }
 
         sync_lanes_from_leader();
         if (cfg_.prompt_exact) {
@@ -403,6 +406,9 @@ GenerateStats LaneScheduler::generate_impl(const std::vector<int32_t>& prompt_to
             leader().last_logits.assign(batch_logits.begin() + static_cast<std::ptrdiff_t>(last_off),
                                         batch_logits.begin() + static_cast<std::ptrdiff_t>(last_off + V));
             if (mh_stride > 0) {
+                if (K > 0) {
+                    model_->seed_draft_kv(draft_state_, batch_mh.data(), K, pos + 1, gpu::StreamKind::Draft);
+                }
                 const std::size_t mh_off = static_cast<std::size_t>(K) * mh_stride;
                 leader().last_main_hidden.assign(
                     batch_mh.begin() + static_cast<std::ptrdiff_t>(mh_off),

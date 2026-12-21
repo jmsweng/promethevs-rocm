@@ -1349,12 +1349,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
 
         backend_->rmsnorm(h_in.data(), lw.attn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
 
-        const auto tq0 = clk::now();
         run_linear(lw.wq_a, norm_buf.data(), seqlen, q_a.data(), stream);
         backend_->rmsnorm(q_a.data(), lw.q_norm.data(), seqlen, cfg_.q_lora_rank, cfg_.norm_eps, q_a.data(), stream);
-        const auto tq1 = clk::now();
         run_linear(lw.wq_b, q_a.data(), seqlen, q.data(), stream);
-        const auto tq2 = clk::now();
 
         const int cr = (l < static_cast<int>(cfg_.compress_ratios.size())) ? cfg_.compress_ratios[l] : 0;
         const float* cos_tbl = (cr > 0) ? comp_rope_cos_.data() : rope_cos_.data();
@@ -1580,20 +1577,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                 1, seqlen, H, RD, HD, true, stream);
         }
 
-        const auto to0 = clk::now();
         o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
         run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
-        const auto to1 = clk::now();
         run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
-        const auto to2 = clk::now();
-        if (do_prof && l == 0 && seqlen == 1) {
-            std::fprintf(stderr, "[prof-attn L=0] wqa=%.2f wqb=%.2f kv+sa=%.2f woa=%.2f wob=%.2f\n",
-                         std::chrono::duration<double, std::milli>(tq1 - tq0).count(),
-                         std::chrono::duration<double, std::milli>(tq2 - tq1).count(),
-                         std::chrono::duration<double, std::milli>(to0 - tq2).count(),
-                         std::chrono::duration<double, std::milli>(to1 - to0).count(),
-                         std::chrono::duration<double, std::milli>(to2 - to1).count());
-        }
 
         std::vector<float> attn_pre_saved;
         if (cfg_.v41_1214_exact) {
@@ -1887,6 +1873,62 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     }
 
     state.seq_pos = start_pos + seqlen;
+}
+
+void DeepSeekV41Model::seed_draft_kv(ForwardState& state,
+                                     const float* main_hidden,
+                                     int seqlen,
+                                     int start_pos,
+                                     gpu::StreamKind stream) {
+    if (!cfg_.v41_1214_exact || main_hidden == nullptr || seqlen <= 0 || mtp_layers_.empty()) {
+        return;
+    }
+    const auto& dw0 = mtp_layers_[0];
+    if (dw0.main_proj.empty()) return;
+    if (state.dspark_window_kv.empty()) {
+        state.init(cfg_);
+    }
+
+    const int D = cfg_.hidden_size;
+    const int HD = cfg_.head_dim;
+    const int RD = cfg_.qk_rope_head_dim;
+    const int half_rd = RD / 2;
+    const int S_win = cfg_.window_size;
+
+    std::vector<float> main_x(static_cast<std::size_t>(seqlen) * D);
+    run_linear(dw0.main_proj, main_hidden, seqlen, main_x.data(), stream);
+    if (!dw0.main_norm.empty()) {
+        backend_->rmsnorm(main_x.data(), dw0.main_norm.data(), seqlen, D, cfg_.norm_eps, main_x.data(), stream);
+    }
+
+    std::vector<float> kv(static_cast<std::size_t>(seqlen) * HD);
+    std::vector<uint8_t> kq(static_cast<std::size_t>(seqlen) * HD);
+    std::vector<float> ks(static_cast<std::size_t>(seqlen) * (HD / 32));
+
+    for (std::size_t j = 0; j < mtp_layers_.size(); ++j) {
+        const auto& mj = mtp_layers_[j];
+        auto& dkv = state.dspark_window_kv[j];
+        run_linear(mj.wkv, main_x.data(), seqlen, kv.data(), stream);
+        if (!mj.kv_norm.empty()) {
+            backend_->rmsnorm(kv.data(), mj.kv_norm.data(), seqlen, HD, cfg_.norm_eps, kv.data(), stream);
+        }
+        apply_rope_interleaved_tail(kv.data(),
+                                    rope_cos_.data() + static_cast<std::size_t>(start_pos) * half_rd,
+                                    rope_sin_.data() + static_cast<std::size_t>(start_pos) * half_rd,
+                                    seqlen, 1, RD, HD, false);
+        backend_->act_quant_fp8(kv.data(), seqlen, HD, kq.data(), ks.data());
+        for (int t = 0; t < seqlen; ++t) {
+            const int slot = (start_pos + t) % S_win;
+            float* dst = dkv.data() + static_cast<std::size_t>(slot) * HD;
+            const uint8_t* qr = kq.data() + static_cast<std::size_t>(t) * HD;
+            const float* sr = ks.data() + static_cast<std::size_t>(t) * (HD / 32);
+            for (int b = 0; b < HD / 32; ++b) {
+                const float sc = sr[b];
+                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = hv41rq::E4M3_TABLE[qr[b * 32 + i]] * sc;
+            }
+        }
+    }
+    state.dspark_pos = start_pos + seqlen;
 }
 
 void DeepSeekV41Model::forward_draft(ForwardState& state,

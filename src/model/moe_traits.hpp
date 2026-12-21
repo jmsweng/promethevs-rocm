@@ -508,6 +508,14 @@ public:
                                 std::vector<float>& out_logits,
                                 std::vector<float>* out_main_hidden = nullptr) = 0;
 
+    virtual void seed_draft_kv(ForwardState& state,
+                               const float* main_hidden,
+                               int seqlen,
+                               int start_pos,
+                               gpu::StreamKind stream) {
+        (void)state; (void)main_hidden; (void)seqlen; (void)start_pos; (void)stream;
+    }
+
     virtual void forward_draft(ForwardState& state,
                                int32_t anchor_token,
                                const float* main_hidden,

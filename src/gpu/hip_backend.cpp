@@ -155,9 +155,14 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     if (free_b > headroom + std::size_t(2) * 1024 * 1024 * 1024) {
         const std::size_t usable = free_b - headroom;
         dense_budget_bytes_ = std::min<std::size_t>(std::size_t(12) * 1024 * 1024 * 1024, usable / 2);
-        b2_budget_bytes_ = (usable > dense_budget_bytes_) ? (usable - dense_budget_bytes_) : 0;
+        fp4_budget_bytes_ = std::min<std::size_t>(std::size_t(2) * 1024 * 1024 * 1024, usable / 8);
+        const std::size_t rem = (usable > dense_budget_bytes_ + fp4_budget_bytes_)
+                                    ? (usable - dense_budget_bytes_ - fp4_budget_bytes_)
+                                    : 0;
+        b2_budget_bytes_ = rem;
     } else {
         dense_budget_bytes_ = free_b / 3;
+        fp4_budget_bytes_ = 0;
         b2_budget_bytes_ = free_b / 3;
     }
 }
@@ -182,6 +187,11 @@ HipBackend::~HipBackend() {
     }
     b2_lru_.clear();
     b2_map_.clear();
+    for (auto& e : fp4_lru_) {
+        if (e.d_mem) (void)hipFree(e.d_mem);
+    }
+    fp4_lru_.clear();
+    fp4_map_.clear();
 
     for (void* s : streams_) {
         if (s) {
@@ -285,6 +295,102 @@ bool HipBackend::get_or_upload_f32(const float* w, int N, int K, void* hip_strea
     dense_used_bytes_ += dev_bytes;
     out_dw = d_w;
     out_is_bf16 = use_bf16;
+    return true;
+}
+
+bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
+                                   const uint8_t* w2_c, const uint8_t* w2_s,
+                                   const uint8_t* w3_c, const uint8_t* w3_s,
+                                   std::size_t w1c_b, std::size_t w1s_b,
+                                   std::size_t w2c_b, std::size_t w2s_b,
+                                   void* hip_stream,
+                                   const uint8_t*& out_w1c, const uint8_t*& out_w1s,
+                                   const uint8_t*& out_w2c, const uint8_t*& out_w2s,
+                                   const uint8_t*& out_w3c, const uint8_t*& out_w3s) {
+    const std::size_t total = 2 * (w1c_b + w1s_b) + w2c_b + w2s_b;
+    if (total < std::size_t(1024) * 1024 || total > fp4_budget_bytes_) {
+        return false;
+    }
+    const uint64_t sig = quick_sig(w1_c, w1c_b);
+
+    std::lock_guard<std::mutex> lk(fp4_mu_);
+    auto it = fp4_map_.find(w1_c);
+    if (it != fp4_map_.end() && it->second->total_bytes == total && it->second->sig == sig) {
+        fp4_lru_.splice(fp4_lru_.begin(), fp4_lru_, it->second);
+        const auto* base = static_cast<const uint8_t*>(it->second->d_mem);
+        out_w1c = base;
+        out_w1s = base + w1c_b;
+        out_w2c = out_w1s + w1s_b;
+        out_w2s = out_w2c + w2c_b;
+        out_w3c = out_w2s + w2s_b;
+        out_w3s = out_w3c + w1c_b;
+        return true;
+    }
+
+    void* d_mem = nullptr;
+    if (it != fp4_map_.end()) {
+        if (it->second->total_bytes == total && it->second->d_mem) {
+            d_mem = it->second->d_mem;
+        } else if (it->second->d_mem) {
+            (void)hipFree(it->second->d_mem);
+        }
+        fp4_used_bytes_ -= it->second->total_bytes;
+        fp4_lru_.erase(it->second);
+        fp4_map_.erase(it);
+    }
+    while (fp4_used_bytes_ + total > fp4_budget_bytes_ && !fp4_lru_.empty()) {
+        auto& victim = fp4_lru_.back();
+        if (!d_mem && victim.total_bytes == total && victim.d_mem) {
+            d_mem = victim.d_mem;
+        } else if (victim.d_mem) {
+            (void)hipFree(victim.d_mem);
+        }
+        fp4_used_bytes_ -= victim.total_bytes;
+        fp4_map_.erase(victim.key);
+        fp4_lru_.pop_back();
+    }
+    if (!d_mem) {
+        if (hipMalloc(&d_mem, total) != hipSuccess) return false;
+    }
+
+    auto* base = static_cast<uint8_t*>(d_mem);
+    const hipStream_t st = as_hip_stream(hip_stream);
+    const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
+    {
+        std::lock_guard<std::mutex> plk(scratch_[copy_si].mu);
+        void* pbuf = scratch_[copy_si].pinned_h2d.ensure(total);
+        if (pbuf) {
+            auto* pb = static_cast<uint8_t*>(pbuf);
+            std::size_t off = 0;
+            std::memcpy(pb + off, w1_c, w1c_b); off += w1c_b;
+            std::memcpy(pb + off, w1_s, w1s_b); off += w1s_b;
+            std::memcpy(pb + off, w2_c, w2c_b); off += w2c_b;
+            std::memcpy(pb + off, w2_s, w2s_b); off += w2s_b;
+            std::memcpy(pb + off, w3_c, w1c_b); off += w1c_b;
+            std::memcpy(pb + off, w3_s, w1s_b);
+            HIP_CHECK(hipMemcpyAsync(base, pb, total, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        } else {
+            std::size_t off = 0;
+            HIP_CHECK(hipMemcpyAsync(base + off, w1_c, w1c_b, hipMemcpyHostToDevice, st)); off += w1c_b;
+            HIP_CHECK(hipMemcpyAsync(base + off, w1_s, w1s_b, hipMemcpyHostToDevice, st)); off += w1s_b;
+            HIP_CHECK(hipMemcpyAsync(base + off, w2_c, w2c_b, hipMemcpyHostToDevice, st)); off += w2c_b;
+            HIP_CHECK(hipMemcpyAsync(base + off, w2_s, w2s_b, hipMemcpyHostToDevice, st)); off += w2s_b;
+            HIP_CHECK(hipMemcpyAsync(base + off, w3_c, w1c_b, hipMemcpyHostToDevice, st)); off += w1c_b;
+            HIP_CHECK(hipMemcpyAsync(base + off, w3_s, w1s_b, hipMemcpyHostToDevice, st));
+        }
+    }
+
+    fp4_lru_.push_front(Fp4VramEntry{w1_c, d_mem, total, sig});
+    fp4_map_[w1_c] = fp4_lru_.begin();
+    fp4_used_bytes_ += total;
+
+    out_w1c = base;
+    out_w1s = base + w1c_b;
+    out_w2c = out_w1s + w1s_b;
+    out_w2s = out_w2c + w2c_b;
+    out_w3c = out_w2s + w2s_b;
+    out_w3s = out_w3c + w1c_b;
     return true;
 }
 
@@ -800,33 +906,61 @@ void HipBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
     const std::size_t w2c_b = static_cast<std::size_t>(D) * (FF / 2);
     const std::size_t w2s_b = static_cast<std::size_t>(D) * (FF / 32);
 
-    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
-    auto* d_w1c = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(w1c_b));
-    auto* d_w1s = static_cast<uint8_t*>(scratch_[si].bufs[2].ensure(w1s_b));
-    auto* d_w2c = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(w2c_b));
-    auto* d_w2s = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(w2s_b));
-    auto* d_w3c = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(w1c_b));
-    auto* d_w3s = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(w1s_b));
+    const std::size_t x_bytes = static_cast<std::size_t>(M) * D * sizeof(float);
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(x_bytes));
     auto* d_rw = route_w ? static_cast<float*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(M) * sizeof(float))) : nullptr;
     auto* d_hidden = static_cast<float*>(scratch_[si].bufs[8].ensure(static_cast<std::size_t>(M) * FF * sizeof(float)));
-    auto* d_out = static_cast<float*>(scratch_[si].bufs[9].ensure(static_cast<std::size_t>(M) * D * sizeof(float)));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[9].ensure(x_bytes));
 
-    HIP_CHECK(hipMemcpyAsync(d_x, x, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w1c, w1_c, w1c_b, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w1s, w1_s, w1s_b, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w2c, w2_c, w2c_b, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w2s, w2_s, w2s_b, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w3c, w3_c, w1c_b, hipMemcpyHostToDevice, st));
-    HIP_CHECK(hipMemcpyAsync(d_w3s, w3_s, w1s_b, hipMemcpyHostToDevice, st));
+    if (x_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_h2d.ensure(x_bytes)) {
+            std::memcpy(p, x, x_bytes);
+            HIP_CHECK(hipMemcpyAsync(d_x, p, x_bytes, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(d_x, x, x_bytes, hipMemcpyHostToDevice, st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(d_x, x, x_bytes, hipMemcpyHostToDevice, st));
+    }
     if (route_w) {
         HIP_CHECK(hipMemcpyAsync(d_rw, route_w, static_cast<std::size_t>(M) * sizeof(float), hipMemcpyHostToDevice, st));
+    }
+
+    const uint8_t *d_w1c = nullptr, *d_w1s = nullptr, *d_w2c = nullptr, *d_w2s = nullptr, *d_w3c = nullptr, *d_w3s = nullptr;
+    if (!get_or_upload_fp4(w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+                           w1c_b, w1s_b, w2c_b, w2s_b, streams_[si],
+                           d_w1c, d_w1s, d_w2c, d_w2s, d_w3c, d_w3s)) {
+        auto* t1c = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(w1c_b));
+        auto* t1s = static_cast<uint8_t*>(scratch_[si].bufs[2].ensure(w1s_b));
+        auto* t2c = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(w2c_b));
+        auto* t2s = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(w2s_b));
+        auto* t3c = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(w1c_b));
+        auto* t3s = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(w1s_b));
+        HIP_CHECK(hipMemcpyAsync(t1c, w1_c, w1c_b, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t1s, w1_s, w1s_b, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t2c, w2_c, w2c_b, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t2s, w2_s, w2s_b, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t3c, w3_c, w1c_b, hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(t3s, w3_s, w1s_b, hipMemcpyHostToDevice, st));
+        d_w1c = t1c; d_w1s = t1s; d_w2c = t2c; d_w2s = t2s; d_w3c = t3c; d_w3s = t3s;
     }
 
     hip_kernels::launch_expert_fp4_swiglu(d_x, M, D, FF, d_w1c, d_w1s,
                                           d_w2c, d_w2s, d_w3c, d_w3s,
                                           d_rw, swiglu_limit, d_hidden, d_out, st);
-    HIP_CHECK(hipMemcpyAsync(out, d_out, static_cast<std::size_t>(M) * D * sizeof(float), hipMemcpyDeviceToHost, st));
-    HIP_CHECK(hipStreamSynchronize(st));
+    if (x_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_d2h.ensure(x_bytes)) {
+            HIP_CHECK(hipMemcpyAsync(p, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::memcpy(out, p, x_bytes);
+        } else {
+            HIP_CHECK(hipMemcpyAsync(out, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(out, d_out, x_bytes, hipMemcpyDeviceToHost, st));
+        HIP_CHECK(hipStreamSynchronize(st));
+    }
 }
 
 void HipBackend::expert_b2_swiglu(const float* x, int M, int D, int FF,

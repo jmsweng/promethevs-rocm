@@ -216,6 +216,12 @@ public:
                         std::vector<float>& out_logits,
                         std::vector<float>* out_main_hidden = nullptr) override;
 
+    void seed_draft_kv(ForwardState& state,
+                       const float* main_hidden,
+                       int seqlen,
+                       int start_pos,
+                       gpu::StreamKind stream) override;
+
     void forward_draft(ForwardState& state,
                        int32_t anchor_token,
                        const float* main_hidden,

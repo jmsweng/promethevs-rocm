@@ -169,6 +169,23 @@ private:
     bool get_or_upload_f32(const float* w, int N, int K, void* hip_stream,
                            const void*& out_dw, bool& out_is_bf16);
 
+    struct Fp4VramEntry {
+        const void* key = nullptr;
+        void* d_mem = nullptr;
+        std::size_t total_bytes = 0;
+        uint64_t sig = 0;
+    };
+
+    bool get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
+                           const uint8_t* w2_c, const uint8_t* w2_s,
+                           const uint8_t* w3_c, const uint8_t* w3_s,
+                           std::size_t w1c_b, std::size_t w1s_b,
+                           std::size_t w2c_b, std::size_t w2s_b,
+                           void* hip_stream,
+                           const uint8_t*& out_w1c, const uint8_t*& out_w1s,
+                           const uint8_t*& out_w2c, const uint8_t*& out_w2s,
+                           const uint8_t*& out_w3c, const uint8_t*& out_w3s);
+
     bool get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                           std::size_t s1, std::size_t s2, void* hip_stream,
                           const uint8_t*& out_dw1, const uint8_t*& out_dw2, const uint8_t*& out_dw3);
@@ -191,6 +208,12 @@ private:
     std::unordered_map<uint64_t, std::list<B2VramEntry>::iterator> b2_map_;
     std::size_t b2_used_bytes_ = 0;
     std::size_t b2_budget_bytes_ = 0;
+
+    std::mutex fp4_mu_;
+    std::list<Fp4VramEntry> fp4_lru_;
+    std::unordered_map<const void*, std::list<Fp4VramEntry>::iterator> fp4_map_;
+    std::size_t fp4_used_bytes_ = 0;
+    std::size_t fp4_budget_bytes_ = 0;
 };
 
 }  // namespace promethevs::gpu
