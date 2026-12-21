@@ -312,7 +312,10 @@ void make_synthetic_fp4_expert(DeepSeekV41Model::FP4Expert& exp, int D, int FF, 
 
 DeepSeekV41Model::PlaneStore::~PlaneStore() {
     for (int f : fds) {
-        if (f >= 0) ::close(f);
+        if (f >= 0) {
+            if (reader) reader->close_file(f);
+            else ::close(f);
+        }
     }
     fds.clear();
     fd = -1;
@@ -377,10 +380,14 @@ bool DeepSeekV41Model::attach_plane_store(const std::string& pl_pack_path,
     }
 
     auto ps = std::make_unique<PlaneStore>();
+    ps->reader = std::make_unique<storage::UringReader>(64, 4 * 1024 * 1024, 16);
     for (std::size_t pi = 0; pi < pack_paths.size(); ++pi) {
         const std::string& pp = pack_paths[pi];
         const std::string idx_p = (pi == 0 && !pl_idx_path.empty()) ? pl_idx_path : (pp + ".idx");
-        int cur_fd = ::open(pp.c_str(), O_RDONLY);
+        int cur_fd = ps->reader->open_file(pp);
+        if (cur_fd < 0) {
+            cur_fd = ::open(pp.c_str(), O_RDONLY);
+        }
         if (cur_fd < 0) {
             if (err) *err = "Failed to open plane pack: " + pp;
             return false;
@@ -975,7 +982,12 @@ bool DeepSeekV41Model::restore_fp4_from_plane(int layer, int expert,
     const auto& loc = it->second;
     const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
     std::vector<uint8_t> pl_buf(total);
-    if (!pl_disk::pread_all(loc.fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+    if (plane_store_->reader) {
+        storage::ReadOp op{loc.fd, loc.offset, pl_buf.data(), total, -1};
+        if (!plane_store_->reader->read_batch(std::span<const storage::ReadOp>(&op, 1))) {
+            return false;
+        }
+    } else if (!pl_disk::pread_all(loc.fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
         return false;
     }
 
@@ -1772,6 +1784,46 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const auto tg1 = clk::now();
         ms_gate += std::chrono::duration<double, std::milli>(tg1 - ta2).count();
 
+        if (mode == ExecMode::Cheap && seqlen == 1 && l + 1 < cfg_.n_layers && cache_ != nullptr) {
+            const auto& next_lw = layers_[static_cast<std::size_t>(l + 1)];
+            if (!next_lw.gate_w.empty() &&
+                static_cast<int>(next_lw.gate_w.size()) == E * D &&
+                K_act > 0 && K_act <= E) {
+                const float* x = norm_buf.data();
+                const float* gw = next_lw.gate_w.data();
+                const float* gb = next_lw.gate_bias.empty() ? nullptr : next_lw.gate_bias.data();
+                std::vector<float> next_scores(static_cast<std::size_t>(E));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (E >= 64)
+#endif
+                for (int e = 0; e < E; ++e) {
+                    const float* w_row = gw + static_cast<std::size_t>(e) * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) {
+                        dot += x[d] * w_row[d];
+                    }
+                    const float sp = (dot > 20.0f) ? dot : std::log1pf(std::exp(dot));
+                    next_scores[static_cast<std::size_t>(e)] =
+                        std::sqrt(std::max(sp, 0.0f)) + (gb ? gb[e] : 0.0f);
+                }
+                std::vector<int> order(static_cast<std::size_t>(E));
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(order.begin(), order.begin() + K_act, order.end(),
+                                  [&](int a, int b) {
+                                      const float sa = next_scores[static_cast<std::size_t>(a)];
+                                      const float sb = next_scores[static_cast<std::size_t>(b)];
+                                      if (sa != sb) return sa > sb;
+                                      return a < b;
+                                  });
+                std::vector<uint16_t> next_eids;
+                next_eids.reserve(static_cast<std::size_t>(K_act));
+                for (int k = 0; k < K_act; ++k) {
+                    next_eids.push_back(static_cast<uint16_t>(order[static_cast<std::size_t>(k)]));
+                }
+                cache_->prefetch_async(static_cast<uint16_t>(l + 1), std::move(next_eids));
+            }
+        }
+
         std::fill(sub_out.begin(), sub_out.end(), 0.0f);
 
         // Group (token, rank) assignments by expert ID so each unique expert is fetched and
@@ -1932,22 +1984,59 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                     et.entry = acq.entry;
                 }
                 const int n_et = static_cast<int>(etasks.size());
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (n_et > 1)
-#endif
+                struct ValidLoc {
+                    int ti = -1;
+                    PlaneIndexLoc loc{};
+                    std::size_t total = 0;
+                };
+                std::vector<ValidLoc> valid_locs;
+                valid_locs.reserve(static_cast<std::size_t>(n_et));
+                std::vector<storage::ReadOp> ops;
+                ops.reserve(static_cast<std::size_t>(n_et));
+
                 for (int ti = 0; ti < n_et; ++ti) {
-                    auto& et = etasks[static_cast<std::size_t>(ti)];
-                    auto& slot = exact_pool[static_cast<std::size_t>(ti)];
+                    const auto& et = etasks[static_cast<std::size_t>(ti)];
                     if (!et.entry || !et.entry->data || !et.entry->is_b2) continue;
                     const uint32_t key = storage::make_key(static_cast<uint16_t>(l), static_cast<uint16_t>(et.eid));
                     auto pit = plane_store_->index.find(key);
                     if (pit == plane_store_->index.end()) continue;
                     const auto& loc = pit->second;
                     const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
+                    auto& slot = exact_pool[static_cast<std::size_t>(ti)];
                     if (slot.pl_buf.size() < total) slot.pl_buf.resize(total);
-                    if (!pl_disk::pread_all(loc.fd, slot.pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
-                        continue;
+                    valid_locs.push_back(ValidLoc{ti, loc, total});
+                    ops.push_back(storage::ReadOp{loc.fd, loc.offset, slot.pl_buf.data(), total, -1});
+                }
+
+                std::vector<uint8_t> read_ok(static_cast<std::size_t>(n_et), 0);
+                if (!ops.empty()) {
+                    const bool batch_ok = (plane_store_->reader != nullptr &&
+                                           plane_store_->reader->read_batch(ops));
+                    if (batch_ok) {
+                        for (const auto& vl : valid_locs) {
+                            read_ok[static_cast<std::size_t>(vl.ti)] = 1;
+                        }
+                    } else {
+                        for (const auto& vl : valid_locs) {
+                            auto& slot = exact_pool[static_cast<std::size_t>(vl.ti)];
+                            if (pl_disk::pread_all(vl.loc.fd, slot.pl_buf.data(), vl.total,
+                                                   static_cast<off_t>(vl.loc.offset))) {
+                                read_ok[static_cast<std::size_t>(vl.ti)] = 1;
+                            }
+                        }
                     }
+                }
+
+                const int n_valid = static_cast<int>(valid_locs.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (n_valid > 1)
+#endif
+                for (int vi = 0; vi < n_valid; ++vi) {
+                    const auto& vl = valid_locs[static_cast<std::size_t>(vi)];
+                    if (!read_ok[static_cast<std::size_t>(vl.ti)]) continue;
+                    auto& et = etasks[static_cast<std::size_t>(vl.ti)];
+                    auto& slot = exact_pool[static_cast<std::size_t>(vl.ti)];
+                    const auto& loc = vl.loc;
                     const std::size_t w1c_b = static_cast<std::size_t>(uFF) * (uD / 2);
                     const std::size_t w1s_b = static_cast<std::size_t>(uFF) * (uD / 32);
                     const std::size_t w2c_b = static_cast<std::size_t>(uD) * (uFF / 2);

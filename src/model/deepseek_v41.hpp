@@ -11,6 +11,7 @@
 #include "gpu/backend.hpp"
 #include "model/moe_traits.hpp"
 #include "storage/expert_cache.hpp"
+#include "storage/uring_io.hpp"
 
 namespace promethevs::model {
 
@@ -83,6 +84,7 @@ public:
     struct PlaneStore {
         int fd = -1;
         std::vector<int> fds;
+        std::unique_ptr<storage::UringReader> reader;
         std::unordered_map<uint32_t, PlaneIndexLoc> index;
         hv41pl::Codebook cb = hv41pl::default_codebook();
         std::unique_ptr<hv41pl::Tables> tables;

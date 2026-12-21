@@ -269,9 +269,17 @@ private:
     std::size_t dense_used_bytes_ = 0;
     std::size_t dense_budget_bytes_ = 0;
 
+    struct B2StreamSlot {
+        void* d_mem = nullptr;
+        std::size_t bytes = 0;
+    };
+
     std::mutex b2_mu_;
     std::list<B2VramEntry> b2_lru_;
     std::unordered_map<uint64_t, std::list<B2VramEntry>::iterator> b2_map_;
+    std::unordered_map<uint64_t, uint16_t> b2_seen_counts_;
+    std::array<B2StreamSlot, 8> b2_stream_ring_{};
+    std::size_t b2_stream_cursor_ = 0;
     std::size_t b2_used_bytes_ = 0;
     std::size_t b2_budget_bytes_ = 0;
 

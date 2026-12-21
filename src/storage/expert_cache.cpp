@@ -28,6 +28,15 @@ ExpertCache::ExpertCache(size_t capacity_bytes,
       decay_interval_(std::max<uint64_t>(1, decay_interval)) {}
 
 ExpertCache::~ExpertCache() {
+    {
+        std::lock_guard<std::mutex> plk(prefetch_mu_);
+        prefetch_stop_ = true;
+    }
+    prefetch_cv_.notify_one();
+    if (prefetch_thread_.joinable()) {
+        prefetch_thread_.join();
+    }
+
     warm_cancel();
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& [k, entry] : entries_) {
@@ -340,6 +349,43 @@ void ExpertCache::prefetch_batch(uint16_t layer, const std::vector<uint16_t>& ex
         p.inf->done = true;
         p.inf->cv.notify_all();
         inflight_.erase(p.key);
+    }
+}
+
+void ExpertCache::prefetch_async(uint16_t layer, std::vector<uint16_t> experts) {
+    if (experts.empty() || all_resident(layer, experts)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> plk(prefetch_mu_);
+        prefetch_layer_ = layer;
+        prefetch_experts_ = std::move(experts);
+        prefetch_pending_ = true;
+        if (!prefetch_thread_.joinable()) {
+            prefetch_thread_ = std::thread(&ExpertCache::prefetch_worker_loop, this);
+        }
+    }
+    prefetch_cv_.notify_one();
+}
+
+void ExpertCache::prefetch_worker_loop() {
+    for (;;) {
+        uint16_t layer = 0;
+        std::vector<uint16_t> experts;
+        {
+            std::unique_lock<std::mutex> plk(prefetch_mu_);
+            prefetch_cv_.wait(plk, [this] {
+                return prefetch_stop_ || prefetch_pending_;
+            });
+            if (prefetch_stop_) {
+                return;
+            }
+            layer = prefetch_layer_;
+            experts = std::move(prefetch_experts_);
+            prefetch_experts_.clear();
+            prefetch_pending_ = false;
+        }
+        prefetch_batch(layer, experts);
     }
 }
 

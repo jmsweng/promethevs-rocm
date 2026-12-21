@@ -75,6 +75,9 @@ public:
     // Parallel io_uring batch-load of all non-resident experts in `experts` for `layer`.
     void prefetch_batch(uint16_t layer, const std::vector<uint16_t>& experts);
 
+    // Non-blocking background prefetch of `experts` for `layer` (1-deep coalesced slot).
+    void prefetch_async(uint16_t layer, std::vector<uint16_t> experts);
+
     void release(const ExpertEntry* entry);
 
     void set_gpu_slot(uint16_t layer, uint16_t expert, int32_t slot);
@@ -111,6 +114,7 @@ private:
     ExpertEntry* find_substitute_locked(uint16_t layer, uint32_t exclude_key) const;
     bool load_key_as_leader(uint32_t key, const Location& loc,
                             uint32_t initial_pins, ExpertEntry*& out_entry);
+    void prefetch_worker_loop();
 
     size_t capacity_bytes_ = 0;
     UringReader* reader_ = nullptr;
@@ -131,6 +135,14 @@ private:
 
     std::atomic<bool> warm_cancel_flag_{false};
     std::thread warm_thread_;
+
+    std::mutex prefetch_mu_;
+    std::condition_variable prefetch_cv_;
+    bool prefetch_stop_ = false;
+    bool prefetch_pending_ = false;
+    uint16_t prefetch_layer_ = 0;
+    std::vector<uint16_t> prefetch_experts_;
+    std::thread prefetch_thread_;
 };
 
 }  // namespace promethevs::storage

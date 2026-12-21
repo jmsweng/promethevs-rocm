@@ -19,7 +19,9 @@ ENGINE_PORT="${PROMETHEVS_ENGINE_PORT:-8099}"
 PROXY_HOST="${PROMETHEVS_PROXY_HOST:-0.0.0.0}"
 PROXY_PORT="${PROMETHEVS_PROXY_PORT:-8100}"
 MODEL_ID="${PROMETHEVS_MODEL_ID:-deepseek-v4.1-flash}"
-CACHE_GB="${PROMETHEVS_CACHE_GB:-36.0}"
+# 32.0 GiB keeps the 62 GiB host completely out of swap (at 36.0 GiB, `free -h`
+# showed 8.6 GiB swap in use alongside dense weights + OS + Open WebUI).
+CACHE_GB="${PROMETHEVS_CACHE_GB:-32.0}"
 MAX_SEQ_LEN="${PROMETHEVS_MAX_SEQ_LEN:-4096}"
 LANES="${PROMETHEVS_LANES:-1}"
 STATE_DIR="${PROMETHEVS_STATE_DIR:-/models/DeepSeek-V4.1-Flash-1214-stores/states}"

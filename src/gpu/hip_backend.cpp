@@ -175,13 +175,14 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     hip_kernels::upload_b2_gv_lut(&hv41b2::g_subsets.gv[0][0], sizeof(hv41b2::g_subsets.gv));
     hip_kernels::upload_fp_luts(hv41rq::E4M3_TABLE.data(), hv41rq::E8M0_TABLE.data());
 
-    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 2.5 GiB headroom).
-    // Give b2 the full remaining budget (reclaiming 2 GiB when SCF FP4 is unused!).
+    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 1.5 GiB headroom
+    // for ROCm runtime, desktop, and the 8-slot b2 streaming ring).
+    // Give b2 the full remaining budget (reclaiming ~2.5 GiB of unused headroom/dense reserve).
     const std::size_t free_b = free_vram_bytes();
-    const std::size_t headroom = std::size_t(2560) * 1024 * 1024;
+    const std::size_t headroom = std::size_t(1536) * 1024 * 1024;
     if (free_b > headroom + std::size_t(2) * 1024 * 1024 * 1024) {
         const std::size_t usable = free_b - headroom;
-        dense_budget_bytes_ = std::min<std::size_t>(std::size_t(12) * 1024 * 1024 * 1024, usable / 2);
+        dense_budget_bytes_ = std::min<std::size_t>(std::size_t(10752) * 1024 * 1024, usable / 2);
         fp4_budget_bytes_ = std::min<std::size_t>(std::size_t(2) * 1024 * 1024 * 1024, usable / 8);
         b2_budget_bytes_ = (usable > dense_budget_bytes_) ? (usable - dense_budget_bytes_) : 0;
     } else {
@@ -212,6 +213,14 @@ HipBackend::~HipBackend() {
     }
     b2_lru_.clear();
     b2_map_.clear();
+    b2_seen_counts_.clear();
+    for (auto& slot : b2_stream_ring_) {
+        if (slot.d_mem) {
+            (void)hipFree(slot.d_mem);
+            slot.d_mem = nullptr;
+            slot.bytes = 0;
+        }
+    }
     for (auto& e : fp4_lru_) {
         if (e.d_mem) (void)hipFree(e.d_mem);
     }
@@ -466,11 +475,84 @@ bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, co
     const uint64_t key = tr.payload_hash ^ (static_cast<uint64_t>(tr.layer) << 48) ^
                          (static_cast<uint64_t>(tr.expert) << 32);
 
+    auto upload_to_device = [&](uint8_t* base) {
+        const hipStream_t st = as_hip_stream(hip_stream);
+        if (pinned_slot != nullptr) {
+            // Caller owns a dedicated pinned slice for this transfer — zero mid-batch sync!
+            if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+                std::memcpy(pinned_slot, b2_w1, total);
+            } else {
+                std::memcpy(pinned_slot, b2_w1, s1);
+                std::memcpy(pinned_slot + s1, b2_w2, s2);
+                std::memcpy(pinned_slot + s1 + s2, b2_w3, s1);
+            }
+            HIP_CHECK(hipMemcpyAsync(base, pinned_slot, total, hipMemcpyHostToDevice, st));
+        } else {
+            const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
+            std::lock_guard<std::mutex> plk(scratch_[copy_si].mu);
+            void* pbuf = scratch_[copy_si].pinned_h2d.ensure(total);
+            if (pbuf) {
+                auto* pb = static_cast<uint8_t*>(pbuf);
+                if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+                    std::memcpy(pb, b2_w1, total);
+                } else {
+                    std::memcpy(pb, b2_w1, s1);
+                    std::memcpy(pb + s1, b2_w2, s2);
+                    std::memcpy(pb + s1 + s2, b2_w3, s1);
+                }
+                HIP_CHECK(hipMemcpyAsync(base, pb, total, hipMemcpyHostToDevice, st));
+                HIP_CHECK(hipStreamSynchronize(st));
+            } else if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
+                HIP_CHECK(hipMemcpyAsync(base, b2_w1, total, hipMemcpyHostToDevice, st));
+            } else {
+                HIP_CHECK(hipMemcpyAsync(base, b2_w1, s1, hipMemcpyHostToDevice, st));
+                HIP_CHECK(hipMemcpyAsync(base + s1, b2_w2, s2, hipMemcpyHostToDevice, st));
+                HIP_CHECK(hipMemcpyAsync(base + s1 + s2, b2_w3, s1, hipMemcpyHostToDevice, st));
+            }
+        }
+    };
+
     std::lock_guard<std::mutex> lk(b2_mu_);
     auto it = b2_map_.find(key);
     if (it != b2_map_.end() && it->second->s1 == s1 && it->second->s2 == s2) {
         b2_lru_.splice(b2_lru_.begin(), b2_lru_, it->second);
+        auto& cnt = b2_seen_counts_[key];
+        if (cnt < UINT16_MAX) ++cnt;
         const auto* base = static_cast<const uint8_t*>(it->second->d_mem);
+        out_dw1 = base;
+        out_dw2 = base + s1;
+        out_dw3 = base + s1 + s2;
+        return true;
+    }
+
+    if (b2_seen_counts_.size() > 32768) {
+        for (auto sit = b2_seen_counts_.begin(); sit != b2_seen_counts_.end();) {
+            sit->second >>= 1;
+            if (sit->second == 0) {
+                sit = b2_seen_counts_.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+    }
+    auto& cnt = b2_seen_counts_[key];
+    if (cnt < UINT16_MAX) ++cnt;
+    const uint16_t hits = cnt;
+
+    // 1-hit cold expert when VRAM cache is full: stream through 8-slot ring without evicting hot experts.
+    if (b2_used_bytes_ + total > b2_budget_bytes_ && hits < 2) {
+        B2StreamSlot& slot = b2_stream_ring_[b2_stream_cursor_++ & 7];
+        if (slot.d_mem == nullptr || slot.bytes < total) {
+            if (slot.d_mem != nullptr) {
+                (void)hipFree(slot.d_mem);
+                slot.d_mem = nullptr;
+                slot.bytes = 0;
+            }
+            if (hipMalloc(&slot.d_mem, total) != hipSuccess) return false;
+            slot.bytes = total;
+        }
+        auto* base = static_cast<uint8_t*>(slot.d_mem);
+        upload_to_device(base);
         out_dw1 = base;
         out_dw2 = base + s1;
         out_dw3 = base + s1 + s2;
@@ -495,40 +577,7 @@ bool HipBackend::get_or_upload_b2(const uint8_t* b2_w1, const uint8_t* b2_w2, co
         if (hipMalloc(&d_mem, total) != hipSuccess) return false;
     }
     auto* base = static_cast<uint8_t*>(d_mem);
-    const hipStream_t st = as_hip_stream(hip_stream);
-    if (pinned_slot != nullptr) {
-        // Caller owns a dedicated pinned slice for this transfer — zero mid-batch sync!
-        if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
-            std::memcpy(pinned_slot, b2_w1, total);
-        } else {
-            std::memcpy(pinned_slot, b2_w1, s1);
-            std::memcpy(pinned_slot + s1, b2_w2, s2);
-            std::memcpy(pinned_slot + s1 + s2, b2_w3, s1);
-        }
-        HIP_CHECK(hipMemcpyAsync(base, pinned_slot, total, hipMemcpyHostToDevice, st));
-    } else {
-        const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
-        std::lock_guard<std::mutex> plk(scratch_[copy_si].mu);
-        void* pbuf = scratch_[copy_si].pinned_h2d.ensure(total);
-        if (pbuf) {
-            auto* pb = static_cast<uint8_t*>(pbuf);
-            if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
-                std::memcpy(pb, b2_w1, total);
-            } else {
-                std::memcpy(pb, b2_w1, s1);
-                std::memcpy(pb + s1, b2_w2, s2);
-                std::memcpy(pb + s1 + s2, b2_w3, s1);
-            }
-            HIP_CHECK(hipMemcpyAsync(base, pb, total, hipMemcpyHostToDevice, st));
-            HIP_CHECK(hipStreamSynchronize(st));
-        } else if (b2_w2 == b2_w1 + s1 && b2_w3 == b2_w2 + s2) {
-            HIP_CHECK(hipMemcpyAsync(base, b2_w1, total, hipMemcpyHostToDevice, st));
-        } else {
-            HIP_CHECK(hipMemcpyAsync(base, b2_w1, s1, hipMemcpyHostToDevice, st));
-            HIP_CHECK(hipMemcpyAsync(base + s1, b2_w2, s2, hipMemcpyHostToDevice, st));
-            HIP_CHECK(hipMemcpyAsync(base + s1 + s2, b2_w3, s1, hipMemcpyHostToDevice, st));
-        }
-    }
+    upload_to_device(base);
 
     b2_lru_.push_front(B2VramEntry{key, d_mem, s1, s2, total});
     b2_map_[key] = b2_lru_.begin();
@@ -1305,8 +1354,8 @@ bool HipBackend::expert_b2_plv1_swiglu_batch(const B2Plv1ExpertTask* tasks, int 
             : nullptr);
     int pl_ring_used = 0;
 
-    // Pinned staging ring for any cold b2 misses.
-    const int b2_ring_slots = std::min(n_tasks, 4);
+    // Pinned staging ring for any cold b2 misses (8 slots avoids mid-batch sync).
+    const int b2_ring_slots = std::min(n_tasks, 8);
     const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
     std::unique_lock<std::mutex> plk(scratch_[copy_si].mu);
     auto* b2_ring = static_cast<uint8_t*>(
