@@ -94,6 +94,38 @@ public:
         (void)out_accum; (void)stream;
     }
 
+    // Upload plv1 1365x16 lookup table for GPU-side bit-exact plv1 restoration.
+    virtual void set_plv1_lut(const uint8_t* lut_1365x16, std::size_t bytes) {
+        (void)lut_1365x16; (void)bytes;
+    }
+
+    // Batched GPU-side plv1 restore + exact FP4 SwiGLU: uses VRAM-cached b2 + host plv1 sections,
+    // restores FP4 directly in GPU scratch memory (zero CPU restore, zero FP4 VRAM cache thrash!),
+    // and accumulates all active exact experts in 1 sync per layer! Returns false if unsupported.
+    struct B2Plv1ExpertTask {
+        const uint8_t* b2_w1 = nullptr;
+        const uint8_t* b2_w2 = nullptr;
+        const uint8_t* b2_w3 = nullptr;
+        const uint8_t* pl_w1 = nullptr;
+        const uint8_t* pl_w2 = nullptr;
+        const uint8_t* pl_w3 = nullptr;
+        std::size_t pl_w1_bytes = 0;
+        std::size_t pl_w2_bytes = 0;
+        std::size_t pl_w3_bytes = 0;
+        const float* x = nullptr;
+        const float* route_w = nullptr;
+        const int* tok_ids = nullptr;
+        int M_e = 0;
+    };
+    virtual bool expert_b2_plv1_swiglu_batch(const B2Plv1ExpertTask* tasks, int n_tasks,
+                                             int M_tot, int D, int FF, float swiglu_limit,
+                                             float* out_accum,
+                                             StreamKind stream = StreamKind::Correction) {
+        (void)tasks; (void)n_tasks; (void)M_tot; (void)D; (void)FF; (void)swiglu_limit;
+        (void)out_accum; (void)stream;
+        return false;
+    }
+
     // Fused GPU-resident shared expert: w1(x), w3(x), SwiGLU, w2(h) in 1 sync.
     virtual void shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
                                           const uint8_t* w1_q, const float* w1_s,

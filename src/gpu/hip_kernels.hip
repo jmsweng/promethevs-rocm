@@ -703,6 +703,209 @@ __global__ void down_proj_fp4_kernel(const float* __restrict__ hidden, int M, in
     }
 }
 
+__global__ void down_proj_fp4_accum_kernel(const float* __restrict__ hidden, int M, int D, int FF,
+                                           const uint8_t* __restrict__ w2_c,
+                                           const uint8_t* __restrict__ w2_s,
+                                           const float* __restrict__ route_w,
+                                           const int* __restrict__ tok_ids,
+                                           float* __restrict__ out_accum) {
+    __shared__ float s_red[8][8];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int r = tid & 7;
+    const int k_lane = tid >> 3;
+    const int d = blockIdx.x * 8 + r;
+    const int m = blockIdx.y;
+    if (m >= M) return;
+
+    const int kb_cnt = FF >> 5;
+    const std::size_t kh = static_cast<std::size_t>(FF) >> 1;
+    const float* hm = hidden + static_cast<std::size_t>(m) * FF;
+
+    float acc = 0.0f;
+    if (d < D) {
+        acc = fp4_row_dot_k_partial(hm, w2_c + static_cast<std::size_t>(d) * kh,
+                                    w2_s + static_cast<std::size_t>(d) * kb_cnt, kb_cnt, k_lane);
+    }
+    if (lane < 8) {
+        s_red[warp_id][lane] = acc;
+    }
+    __syncthreads();
+    if (tid < 8) {
+        const int d_out = blockIdx.x * 8 + tid;
+        if (d_out < D) {
+            const float sum = ((s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]) +
+                               (s_red[4][tid] + s_red[5][tid]) + (s_red[6][tid] + s_red[7][tid])) * 0.5f;
+            const float rw = route_w ? route_w[m] : 1.0f;
+            const int tok = tok_ids[m];
+            out_accum[static_cast<std::size_t>(tok) * D + d_out] += sum * rw;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4b. GPU-side bit-exact plv1 -> FP4 restoration (1 thread per 8-row group g).
+//     Reads b2v1 (already in VRAM) + plv1 section, restores exact FP4 codes & scales.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint8_t plv1_read_4bits(const uint8_t* pbase, std::size_t& bitpos) {
+    const std::size_t bo = bitpos >> 3;
+    const uint32_t w = static_cast<uint32_t>(pbase[bo]) |
+                       (static_cast<uint32_t>(pbase[bo + 1]) << 8);
+    const uint8_t nib = static_cast<uint8_t>((w >> (bitpos & 7)) & 0xFu);
+    bitpos += 4;
+    return nib;
+}
+
+__device__ __forceinline__ uint8_t plv1_read_1bit(const uint8_t* pbase, std::size_t& bitpos) {
+    const std::size_t bo = bitpos >> 3;
+    const uint8_t b = static_cast<uint8_t>((pbase[bo] >> (bitpos & 7)) & 1u);
+    bitpos += 1;
+    return b;
+}
+
+__global__ void restore_plv1_matrix_kernel(const uint8_t* __restrict__ b2sec,
+                                           const uint8_t* __restrict__ plsec,
+                                           const uint8_t* __restrict__ plv1_lut,
+                                           uint32_t N, uint32_t K,
+                                           uint32_t zero_sign,
+                                           uint64_t field_off,
+                                           uint64_t table_off,
+                                           uint64_t patch_off,
+                                           uint8_t* __restrict__ out_codes,
+                                           uint8_t* __restrict__ out_scales) {
+    // Load 1365 * 16 = 21,840 B LUT into LDS once per block via uint4 (1365 uint4s).
+    __shared__ uint8_t s_lut[1365 * 16];
+    const uint4* lut_src = reinterpret_cast<const uint4*>(plv1_lut);
+    uint4* lut_dst = reinterpret_cast<uint4*>(s_lut);
+    for (int i = threadIdx.x; i < 1365; i += blockDim.x) {
+        lut_dst[i] = lut_src[i];
+    }
+    __syncthreads();
+
+    const uint32_t ngroups = N >> 3;
+    const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+
+    const uint32_t ncb = K >> 5;
+    const std::size_t kh = static_cast<std::size_t>(K) >> 1;
+    const std::size_t kb = static_cast<std::size_t>(ncb);
+    const std::size_t ntiles = static_cast<std::size_t>(ngroups) * ncb;
+
+    const uint8_t* b2_meta_base = b2sec + ntiles * 64;
+    const uint8_t* field_base = plsec + field_off;
+    const uint32_t* table = reinterpret_cast<const uint32_t*>(plsec + table_off);
+    const uint8_t* pbase = plsec + patch_off + table[g];
+    std::size_t bitpos = 0;
+
+    // Pass 1: LUT decode + 4-bit escape patching (exact Contract E1 order).
+    for (uint32_t cb_idx = 0; cb_idx < ncb; ++cb_idx) {
+        const std::size_t t = static_cast<std::size_t>(g) * ncb + cb_idx;
+        const uint8_t* b2_ctile = b2sec + t * 64;
+        const uint8_t* b2_mtile = b2_meta_base + t * 19;
+        const uint8_t* f_tile = field_base + t * 64;
+
+        uint32_t ranks[8];
+        for (uint32_t r = 0; r < 8; ++r) {
+            const int bit0 = 11 * static_cast<int>(r);
+            const int byte0 = bit0 >> 3;
+            const int shift = bit0 & 7;
+            const uint32_t w = static_cast<uint32_t>(b2_mtile[byte0]) |
+                               (static_cast<uint32_t>(b2_mtile[byte0 + 1]) << 8) |
+                               (static_cast<uint32_t>(b2_mtile[byte0 + 2]) << 16);
+            ranks[r] = (w >> shift) & 0x7FFu;
+            if (out_scales) {
+                out_scales[static_cast<std::size_t>(g * 8 + r) * kb + cb_idx] = b2_mtile[11 + r];
+            }
+        }
+
+        for (uint32_t rp = 0; rp < 8; rp += 2) {
+            const uint8_t* lut0 = s_lut + static_cast<std::size_t>(ranks[rp]) * 16;
+            const uint8_t* lut1 = s_lut + static_cast<std::size_t>(ranks[rp + 1]) * 16;
+            const uint8_t* bc0 = b2_ctile + rp * 8;
+            const uint8_t* bc1 = b2_ctile + (rp + 1) * 8;
+            const uint8_t* fc0 = f_tile + rp * 8;
+            const uint8_t* fc1 = f_tile + (rp + 1) * 8;
+
+            uint8_t d0[16], d1[16];
+            uint32_t ev_esc = 0, od_esc = 0;
+
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t b0 = bc0[j], f0 = fc0[j];
+                const uint8_t e0 = (b0 & 3u) | ((f0 & 3u) << 2);
+                const uint8_t o0 = ((b0 >> 4) & 3u) | (((f0 >> 4) & 3u) << 2);
+                d0[j] = static_cast<uint8_t>(lut0[e0] | (lut0[o0] << 4));
+                if (e0 > 11u) ev_esc |= (1u << j);
+                if (o0 > 11u) od_esc |= (1u << j);
+
+                const uint8_t e0h = ((b0 >> 2) & 3u) | (((f0 >> 2) & 3u) << 2);
+                const uint8_t o0h = ((b0 >> 6) & 3u) | (((f0 >> 6) & 3u) << 2);
+                d0[j + 8] = static_cast<uint8_t>(lut0[e0h] | (lut0[o0h] << 4));
+                if (e0h > 11u) ev_esc |= (1u << (j + 8));
+                if (o0h > 11u) od_esc |= (1u << (j + 8));
+
+                const uint8_t b1 = bc1[j], f1 = fc1[j];
+                const uint8_t e1 = (b1 & 3u) | ((f1 & 3u) << 2);
+                const uint8_t o1 = ((b1 >> 4) & 3u) | (((f1 >> 4) & 3u) << 2);
+                d1[j] = static_cast<uint8_t>(lut1[e1] | (lut1[o1] << 4));
+                if (e1 > 11u) ev_esc |= (1u << (j + 16));
+                if (o1 > 11u) od_esc |= (1u << (j + 16));
+
+                const uint8_t e1h = ((b1 >> 2) & 3u) | (((f1 >> 2) & 3u) << 2);
+                const uint8_t o1h = ((b1 >> 6) & 3u) | (((f1 >> 6) & 3u) << 2);
+                d1[j + 8] = static_cast<uint8_t>(lut1[e1h] | (lut1[o1h] << 4));
+                if (e1h > 11u) ev_esc |= (1u << (j + 24));
+                if (o1h > 11u) od_esc |= (1u << (j + 24));
+            }
+
+            while (ev_esc) {
+                const int j = __ffs(ev_esc) - 1;
+                ev_esc &= ev_esc - 1;
+                const uint8_t nib = plv1_read_4bits(pbase, bitpos);
+                if (j < 16) d0[j] = static_cast<uint8_t>((d0[j] & 0xF0u) | nib);
+                else        d1[j - 16] = static_cast<uint8_t>((d1[j - 16] & 0xF0u) | nib);
+            }
+            while (od_esc) {
+                const int j = __ffs(od_esc) - 1;
+                od_esc &= od_esc - 1;
+                const uint8_t nib = plv1_read_4bits(pbase, bitpos);
+                if (j < 16) d0[j] = static_cast<uint8_t>((d0[j] & 0x0Fu) | (nib << 4));
+                else        d1[j - 16] = static_cast<uint8_t>((d1[j - 16] & 0x0Fu) | (nib << 4));
+            }
+
+            uint8_t* dst0 = out_codes + static_cast<std::size_t>(g * 8 + rp) * kh + static_cast<std::size_t>(cb_idx) * 16;
+            uint8_t* dst1 = out_codes + static_cast<std::size_t>(g * 8 + rp + 1) * kh + static_cast<std::size_t>(cb_idx) * 16;
+            for (int j = 0; j < 16; ++j) {
+                dst0[j] = d0[j];
+                dst1[j] = d1[j];
+            }
+        }
+    }
+
+    // Pass 2: 1-bit zero_sign restoration (-0 nibble 8).
+    if (zero_sign) {
+        for (uint32_t cb_idx = 0; cb_idx < ncb; ++cb_idx) {
+            for (uint32_t rp = 0; rp < 8; rp += 2) {
+                uint8_t* dst0 = out_codes + static_cast<std::size_t>(g * 8 + rp) * kh + static_cast<std::size_t>(cb_idx) * 16;
+                uint8_t* dst1 = out_codes + static_cast<std::size_t>(g * 8 + rp + 1) * kh + static_cast<std::size_t>(cb_idx) * 16;
+                for (int j = 0; j < 16; ++j) {
+                    if ((dst0[j] & 0x0Fu) == 0u && plv1_read_1bit(pbase, bitpos)) dst0[j] |= 0x08u;
+                }
+                for (int j = 0; j < 16; ++j) {
+                    if ((dst1[j] & 0x0Fu) == 0u && plv1_read_1bit(pbase, bitpos)) dst1[j] |= 0x08u;
+                }
+                for (int j = 0; j < 16; ++j) {
+                    if ((dst0[j] >> 4) == 0u && plv1_read_1bit(pbase, bitpos)) dst0[j] |= 0x80u;
+                }
+                for (int j = 0; j < 16; ++j) {
+                    if ((dst1[j] >> 4) == 0u && plv1_read_1bit(pbase, bitpos)) dst1[j] |= 0x80u;
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. expert_b2_swiglu: Decodes b2v1 [codes stream][meta stream] directly on GPU
 //    using constant-memory 1365-entry gv LUT!
@@ -1821,6 +2024,34 @@ void launch_expert_fp4_swiglu(const float* x, int M, int D, int FF,
     HIP_CHECK(hipGetLastError());
     hipLaunchKernelGGL(down_proj_fp4_kernel, dim3((D + 7) / 8, M), dim3(256), 0, stream,
                        hidden_scratch, M, D, FF, w2_c, w2_s, route_w, out);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_expert_fp4_swiglu_accum(const float* x, int M, int D, int FF,
+                                    const uint8_t* w1_c, const uint8_t* w1_s,
+                                    const uint8_t* w2_c, const uint8_t* w2_s,
+                                    const uint8_t* w3_c, const uint8_t* w3_s,
+                                    const float* route_w, const int* tok_ids, float swiglu_limit,
+                                    float* hidden_scratch, float* out_accum, hipStream_t stream) {
+    hipLaunchKernelGGL(gate_up_swiglu_fp4_kernel, dim3((FF + 7) / 8, M), dim3(256), 0, stream,
+                       x, M, D, FF, w1_c, w1_s, w3_c, w3_s, swiglu_limit, hidden_scratch);
+    HIP_CHECK(hipGetLastError());
+    hipLaunchKernelGGL(down_proj_fp4_accum_kernel, dim3((D + 7) / 8, M), dim3(256), 0, stream,
+                       hidden_scratch, M, D, FF, w2_c, w2_s, route_w, tok_ids, out_accum);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_restore_plv1_matrix(const uint8_t* b2sec, const uint8_t* plsec,
+                                const uint8_t* plv1_lut,
+                                uint32_t N, uint32_t K, uint32_t zero_sign,
+                                uint64_t field_off, uint64_t table_off, uint64_t patch_off,
+                                uint8_t* out_codes, uint8_t* out_scales, hipStream_t stream) {
+    const uint32_t ngroups = N >> 3;
+    const uint32_t threads = 64;
+    const uint32_t blocks = (ngroups + threads - 1) / threads;
+    hipLaunchKernelGGL(restore_plv1_matrix_kernel, dim3(blocks), dim3(threads), 0, stream,
+                       b2sec, plsec, plv1_lut, N, K, zero_sign,
+                       field_off, table_off, patch_off, out_codes, out_scales);
     HIP_CHECK(hipGetLastError());
 }
 

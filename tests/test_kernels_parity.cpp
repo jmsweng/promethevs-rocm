@@ -10,6 +10,7 @@
 #include "cpu/avx2_b2_fp4.hpp"
 #include "formats/b2_format.hpp"
 #include "formats/e2m1_e4m3.hpp"
+#include "formats/plane_format.hpp"
 #include "gpu/cpu_ref_backend.hpp"
 
 #ifdef PROMETHEVS_HAS_HIP
@@ -379,6 +380,34 @@ void test_hip_parity() {
         cpu.engram_fuse(h_cpu.data(), key.data(), val.data(), qw.data(), kw.data(), N_tok, hc_mult, D, 1e-6f);
         hip.engram_fuse(h_hip.data(), key.data(), val.data(), qw.data(), kw.data(), N_tok, hc_mult, D, 1e-6f);
         check_close(h_hip.data(), h_cpu.data(), h_cpu.size(), 1e-5f, 1e-5f, "engram_fuse");
+    }
+
+    // 11. GPU plv1 bit-exact restore (including -0 nibble 8)
+    {
+        const uint32_t N = 128, K = 256;
+        std::vector<uint8_t> src_c, src_s;
+        fill_random_fp4(rng, N, K, src_c, src_s);
+        // Inject explicit -0 (nibble 8) and +0 (nibble 0) entries to test zero_sign=1!
+        for (std::size_t i = 0; i < src_c.size(); i += 7) {
+            src_c[i] = static_cast<uint8_t>((i & 1) ? 0x80u : 0x08u);
+        }
+        std::vector<uint8_t> b2_sec(hv41b2::section_bytes(N, K));
+        hv41b2::encode_matrix(src_c.data(), src_s.data(), N, K, 0, 0, 0, b2_sec.data());
+        std::vector<uint8_t> pl_sec;
+        const int enc_rc = hv41pl::encode_section(
+            src_c.data(), src_s.data(), b2_sec.data(), N, K, 0, 0, 0, pl_sec, true);
+        check_true(enc_rc == 0, "plv1 encode_section");
+
+        hv41pl::Tables tab(hv41pl::default_codebook());
+        hip.set_plv1_lut(&tab.lut[0][0], hv41b2::NSUB * 16);
+
+        std::vector<uint8_t> gpu_c(src_c.size(), 0), gpu_s(src_s.size(), 0);
+        const bool ok = hip.restore_plv1_matrix_gpu(
+            b2_sec.data(), b2_sec.size(), pl_sec.data(), pl_sec.size(),
+            N, K, gpu_c.data(), gpu_s.data());
+        check_true(ok, "restore_plv1_matrix_gpu");
+        check_eq_vec(gpu_c, src_c, "gpu plv1 restore codes bit-exact");
+        check_eq_vec(gpu_s, src_s, "gpu plv1 restore scales bit-exact");
     }
 
     std::printf("[PASS] All HipBackend parity tests passed! Free VRAM: %.1f MiB\n",

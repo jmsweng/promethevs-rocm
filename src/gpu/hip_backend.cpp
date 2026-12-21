@@ -14,6 +14,7 @@
 
 #include "formats/b2_format.hpp"
 #include "formats/e2m1_e4m3.hpp"
+#include "formats/plane_format.hpp"
 #include "gpu/hip_arch.cuh"
 
 namespace promethevs::gpu {
@@ -49,6 +50,17 @@ void launch_expert_fp4_swiglu(const float* x, int M, int D, int FF,
                               const uint8_t* w3_c, const uint8_t* w3_s,
                               const float* route_w, float swiglu_limit,
                               float* hidden_scratch, float* out, hipStream_t stream);
+void launch_expert_fp4_swiglu_accum(const float* x, int M, int D, int FF,
+                                    const uint8_t* w1_c, const uint8_t* w1_s,
+                                    const uint8_t* w2_c, const uint8_t* w2_s,
+                                    const uint8_t* w3_c, const uint8_t* w3_s,
+                                    const float* route_w, const int* tok_ids, float swiglu_limit,
+                                    float* hidden_scratch, float* out_accum, hipStream_t stream);
+void launch_restore_plv1_matrix(const uint8_t* b2sec, const uint8_t* plsec,
+                                const uint8_t* plv1_lut,
+                                uint32_t N, uint32_t K, uint32_t zero_sign,
+                                uint64_t field_off, uint64_t table_off, uint64_t patch_off,
+                                uint8_t* out_codes, uint8_t* out_scales, hipStream_t stream);
 void launch_expert_b2_swiglu(const float* x, int M, int D, int FF,
                              const uint8_t* b2_w1, const uint8_t* b2_w2, const uint8_t* b2_w3,
                              const float* route_w, float swiglu_limit,
@@ -205,6 +217,11 @@ HipBackend::~HipBackend() {
     }
     fp4_lru_.clear();
     fp4_map_.clear();
+    if (d_plv1_lut_) {
+        (void)hipFree(d_plv1_lut_);
+        d_plv1_lut_ = nullptr;
+        plv1_lut_bytes_ = 0;
+    }
 
     for (void* s : streams_) {
         if (s) {
@@ -1191,6 +1208,194 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
 
     HIP_CHECK(hipMemcpyAsync(out_accum, d_out_accum, out_bytes, hipMemcpyDeviceToHost, st));
     HIP_CHECK(hipStreamSynchronize(st));
+}
+
+void HipBackend::set_plv1_lut(const uint8_t* lut_1365x16, std::size_t bytes) {
+    if (!lut_1365x16 || bytes == 0) return;
+    if (d_plv1_lut_) {
+        (void)hipFree(d_plv1_lut_);
+        d_plv1_lut_ = nullptr;
+        plv1_lut_bytes_ = 0;
+    }
+    HIP_CHECK(hipMalloc(&d_plv1_lut_, bytes));
+    HIP_CHECK(hipMemcpy(d_plv1_lut_, lut_1365x16, bytes, hipMemcpyHostToDevice));
+    plv1_lut_bytes_ = bytes;
+}
+
+bool HipBackend::restore_plv1_matrix_gpu(const uint8_t* b2sec, std::size_t b2_bytes,
+                                         const uint8_t* plsec, std::size_t pl_bytes,
+                                         uint32_t N, uint32_t K,
+                                         uint8_t* out_codes, uint8_t* out_scales,
+                                         StreamKind stream) {
+    if (!d_plv1_lut_ || !b2sec || !plsec || !out_codes) return false;
+    hv41pl::SecHdr hdr{};
+    std::memcpy(&hdr, plsec, sizeof(hdr));
+    if (std::memcmp(hdr.magic, hv41pl::SEC_MAGIC, 8) != 0) return false;
+
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const std::size_t code_bytes = static_cast<std::size_t>(N) * (K / 2);
+    const std::size_t scale_bytes = static_cast<std::size_t>(N) * (K / 32);
+    auto* d_b2 = static_cast<uint8_t*>(scratch_[si].bufs[0].ensure(b2_bytes));
+    auto* d_pl = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(pl_bytes));
+    auto* d_c = static_cast<uint8_t*>(scratch_[si].bufs[2].ensure(code_bytes));
+    auto* d_s = out_scales ? static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(scale_bytes)) : nullptr;
+
+    HIP_CHECK(hipMemcpyAsync(d_b2, b2sec, b2_bytes, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_pl, plsec, pl_bytes, hipMemcpyHostToDevice, st));
+    hip_kernels::launch_restore_plv1_matrix(
+        d_b2, d_pl, static_cast<const uint8_t*>(d_plv1_lut_),
+        N, K, hdr.zero_sign, hdr.field_off, hdr.table_off, hdr.patch_off, d_c, d_s, st);
+    HIP_CHECK(hipMemcpyAsync(out_codes, d_c, code_bytes, hipMemcpyDeviceToHost, st));
+    if (out_scales) {
+        HIP_CHECK(hipMemcpyAsync(out_scales, d_s, scale_bytes, hipMemcpyDeviceToHost, st));
+    }
+    HIP_CHECK(hipStreamSynchronize(st));
+    return true;
+}
+
+bool HipBackend::expert_b2_plv1_swiglu_batch(const B2Plv1ExpertTask* tasks, int n_tasks,
+                                             int M_tot, int D, int FF, float swiglu_limit,
+                                             float* out_accum, StreamKind stream) {
+    if (!d_plv1_lut_ || n_tasks <= 0 || M_tot <= 0) return false;
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const std::size_t s1 = hv41b2::section_bytes(static_cast<uint32_t>(FF), static_cast<uint32_t>(D));
+    const std::size_t s2 = hv41b2::section_bytes(static_cast<uint32_t>(D), static_cast<uint32_t>(FF));
+    const std::size_t b2_total = s1 + s2 + s1;
+    const std::size_t out_bytes = static_cast<std::size_t>(M_tot) * D * sizeof(float);
+
+    int max_me = 1;
+    std::size_t max_pl_total = 0;
+    for (int t = 0; t < n_tasks; ++t) {
+        if (tasks[t].M_e > max_me) max_me = tasks[t].M_e;
+        const std::size_t pt = tasks[t].pl_w1_bytes + tasks[t].pl_w2_bytes + tasks[t].pl_w3_bytes;
+        if (pt > max_pl_total) max_pl_total = pt;
+    }
+
+    const std::size_t w1c_b = static_cast<std::size_t>(FF) * (D / 2);
+    const std::size_t w1s_b = static_cast<std::size_t>(FF) * (D / 32);
+    const std::size_t w2c_b = static_cast<std::size_t>(D) * (FF / 2);
+    const std::size_t w2s_b = static_cast<std::size_t>(D) * (FF / 32);
+
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(max_me) * D * sizeof(float)));
+    auto* d_rw = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(max_me) * sizeof(float)));
+    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(max_me) * FF * sizeof(float)));
+    auto* d_out_accum = static_cast<float*>(scratch_[si].bufs[3].ensure(out_bytes));
+    auto* d_pl = static_cast<uint8_t*>(scratch_[si].bufs[4].ensure(max_pl_total));
+    auto* d_toks = static_cast<int*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(max_me) * sizeof(int)));
+    auto* d_w1c = static_cast<uint8_t*>(scratch_[si].bufs[8].ensure(w1c_b));
+    auto* d_w1s = static_cast<uint8_t*>(scratch_[si].bufs[9].ensure(w1s_b));
+    auto* d_w2c = static_cast<uint8_t*>(scratch_[si].bufs[10].ensure(w2c_b));
+    auto* d_w2s = static_cast<uint8_t*>(scratch_[si].bufs[11].ensure(w2s_b));
+    auto* d_w3c = static_cast<uint8_t*>(scratch_[si].bufs[12].ensure(w1c_b));
+    auto* d_w3s = static_cast<uint8_t*>(scratch_[si].bufs[13].ensure(w1s_b));
+
+    HIP_CHECK(hipMemsetAsync(d_out_accum, 0, out_bytes, st));
+
+    // Pinned staging ring for plv1 H2D (4 slots avoids mid-batch sync on most batches).
+    const int pl_ring_slots = std::min(n_tasks, 4);
+    auto* pl_ring = static_cast<uint8_t*>(
+        (max_pl_total >= 32768 && pl_ring_slots > 0)
+            ? scratch_[si].pinned_h2d.ensure(static_cast<std::size_t>(pl_ring_slots) * max_pl_total)
+            : nullptr);
+    int pl_ring_used = 0;
+
+    // Pinned staging ring for any cold b2 misses.
+    const int b2_ring_slots = std::min(n_tasks, 4);
+    const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
+    std::unique_lock<std::mutex> plk(scratch_[copy_si].mu);
+    auto* b2_ring = static_cast<uint8_t*>(
+        (b2_total >= std::size_t(1024) * 1024 && b2_ring_slots > 0)
+            ? scratch_[copy_si].pinned_h2d.ensure(static_cast<std::size_t>(b2_ring_slots) * b2_total)
+            : nullptr);
+    if (!b2_ring) plk.unlock();
+    int b2_ring_used = 0;
+
+    const auto* d_lut = static_cast<const uint8_t*>(d_plv1_lut_);
+
+    for (int t = 0; t < n_tasks; ++t) {
+        const auto& tk = tasks[t];
+        if (tk.M_e <= 0 || !tk.b2_w1 || !tk.pl_w1 || !tk.pl_w2 || !tk.pl_w3) continue;
+
+        hv41pl::SecHdr h1{}, h2{}, h3{};
+        std::memcpy(&h1, tk.pl_w1, sizeof(h1));
+        std::memcpy(&h2, tk.pl_w2, sizeof(h2));
+        std::memcpy(&h3, tk.pl_w3, sizeof(h3));
+
+        // 1. Get b2 weights from 16 GiB VRAM cache (100% hit on warm experts!).
+        const uint8_t *d_b2_1 = nullptr, *d_b2_2 = nullptr, *d_b2_3 = nullptr;
+        uint8_t* b2_pslot = nullptr;
+        if (b2_ring) {
+            if (b2_ring_used == b2_ring_slots) {
+                HIP_CHECK(hipStreamSynchronize(st));
+                b2_ring_used = 0;
+                pl_ring_used = 0;
+            }
+            b2_pslot = b2_ring + static_cast<std::size_t>(b2_ring_used++) * b2_total;
+        }
+        if (!get_or_upload_b2(tk.b2_w1, tk.b2_w2, tk.b2_w3, s1, s2, streams_[si],
+                              d_b2_1, d_b2_2, d_b2_3, b2_pslot)) {
+            auto* tb2 = static_cast<uint8_t*>(scratch_[si].bufs[5].ensure(b2_total));
+            HIP_CHECK(hipMemcpyAsync(tb2, tk.b2_w1, s1, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tb2 + s1, tk.b2_w2, s2, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tb2 + s1 + s2, tk.b2_w3, s1, hipMemcpyHostToDevice, st));
+            d_b2_1 = tb2; d_b2_2 = tb2 + s1; d_b2_3 = tb2 + s1 + s2;
+        }
+
+        // 2. Upload plv1 record via pinned ring (no per-expert sync!).
+        const std::size_t pt = tk.pl_w1_bytes + tk.pl_w2_bytes + tk.pl_w3_bytes;
+        if (pl_ring) {
+            if (pl_ring_used == pl_ring_slots) {
+                HIP_CHECK(hipStreamSynchronize(st));
+                pl_ring_used = 0;
+                b2_ring_used = 0;
+            }
+            uint8_t* pslot = pl_ring + static_cast<std::size_t>(pl_ring_used++) * max_pl_total;
+            if (tk.pl_w2 == tk.pl_w1 + tk.pl_w1_bytes && tk.pl_w3 == tk.pl_w2 + tk.pl_w2_bytes) {
+                std::memcpy(pslot, tk.pl_w1, pt);
+            } else {
+                std::memcpy(pslot, tk.pl_w1, tk.pl_w1_bytes);
+                std::memcpy(pslot + tk.pl_w1_bytes, tk.pl_w2, tk.pl_w2_bytes);
+                std::memcpy(pslot + tk.pl_w1_bytes + tk.pl_w2_bytes, tk.pl_w3, tk.pl_w3_bytes);
+            }
+            HIP_CHECK(hipMemcpyAsync(d_pl, pslot, pt, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(d_pl, tk.pl_w1, tk.pl_w1_bytes, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(d_pl + tk.pl_w1_bytes, tk.pl_w2, tk.pl_w2_bytes, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(d_pl + tk.pl_w1_bytes + tk.pl_w2_bytes, tk.pl_w3, tk.pl_w3_bytes, hipMemcpyHostToDevice, st));
+        }
+
+        // 3. Restore exact FP4 codes & scales directly in VRAM scratch!
+        const uint8_t* d_pl1 = d_pl;
+        const uint8_t* d_pl2 = d_pl + tk.pl_w1_bytes;
+        const uint8_t* d_pl3 = d_pl2 + tk.pl_w2_bytes;
+        hip_kernels::launch_restore_plv1_matrix(
+            d_b2_1, d_pl1, d_lut, static_cast<uint32_t>(FF), static_cast<uint32_t>(D),
+            h1.zero_sign, h1.field_off, h1.table_off, h1.patch_off, d_w1c, d_w1s, st);
+        hip_kernels::launch_restore_plv1_matrix(
+            d_b2_2, d_pl2, d_lut, static_cast<uint32_t>(D), static_cast<uint32_t>(FF),
+            h2.zero_sign, h2.field_off, h2.table_off, h2.patch_off, d_w2c, d_w2s, st);
+        hip_kernels::launch_restore_plv1_matrix(
+            d_b2_3, d_pl3, d_lut, static_cast<uint32_t>(FF), static_cast<uint32_t>(D),
+            h3.zero_sign, h3.field_off, h3.table_off, h3.patch_off, d_w3c, d_w3s, st);
+
+        // 4. Upload small x, rw, toks and run exact FP4 SwiGLU accumulating into d_out_accum!
+        HIP_CHECK(hipMemcpyAsync(d_x, tk.x, static_cast<std::size_t>(tk.M_e) * D * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_rw, tk.route_w, static_cast<std::size_t>(tk.M_e) * sizeof(float), hipMemcpyHostToDevice, st));
+        HIP_CHECK(hipMemcpyAsync(d_toks, tk.tok_ids, static_cast<std::size_t>(tk.M_e) * sizeof(int), hipMemcpyHostToDevice, st));
+        hip_kernels::launch_expert_fp4_swiglu_accum(
+            d_x, tk.M_e, D, FF, d_w1c, d_w1s, d_w2c, d_w2s, d_w3c, d_w3s,
+            d_rw, d_toks, swiglu_limit, d_hidden, d_out_accum, st);
+    }
+
+    HIP_CHECK(hipMemcpyAsync(out_accum, d_out_accum, out_bytes, hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipStreamSynchronize(st));
+    return true;
 }
 
 void HipBackend::shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,

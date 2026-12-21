@@ -67,6 +67,20 @@ public:
                                 float* out_accum,
                                 StreamKind stream = StreamKind::Lane0) override;
 
+    void set_plv1_lut(const uint8_t* lut_1365x16, std::size_t bytes) override;
+
+    bool expert_b2_plv1_swiglu_batch(const B2Plv1ExpertTask* tasks, int n_tasks,
+                                     int M_tot, int D, int FF, float swiglu_limit,
+                                     float* out_accum,
+                                     StreamKind stream = StreamKind::Correction) override;
+
+    // Direct GPU plv1 restore helper for unit/parity testing.
+    bool restore_plv1_matrix_gpu(const uint8_t* b2sec, std::size_t b2_bytes,
+                                 const uint8_t* plsec, std::size_t pl_bytes,
+                                 uint32_t N, uint32_t K,
+                                 uint8_t* out_codes, uint8_t* out_scales,
+                                 StreamKind stream = StreamKind::Correction);
+
     void shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
                                   const uint8_t* w1_q, const float* w1_s,
                                   const uint8_t* w2_q, const float* w2_s,
@@ -261,6 +275,9 @@ private:
     std::unordered_map<uint64_t, std::list<Fp4VramEntry>::iterator> fp4_map_;
     std::size_t fp4_used_bytes_ = 0;
     std::size_t fp4_budget_bytes_ = 0;
+
+    void* d_plv1_lut_ = nullptr;
+    std::size_t plv1_lut_bytes_ = 0;
 };
 
 }  // namespace promethevs::gpu
