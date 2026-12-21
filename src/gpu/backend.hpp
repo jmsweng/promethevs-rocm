@@ -123,6 +123,24 @@ public:
                                    float* out,
                                    StreamKind stream = StreamKind::Correction) = 0;
 
+    virtual bool has_fp4_cached(uint64_t cache_key) const {
+        (void)cache_key;
+        return false;
+    }
+
+    virtual void expert_fp4_swiglu_keyed(uint64_t cache_key,
+                                         const float* x, int M, int D, int FF,
+                                         const uint8_t* w1_c, const uint8_t* w1_s,
+                                         const uint8_t* w2_c, const uint8_t* w2_s,
+                                         const uint8_t* w3_c, const uint8_t* w3_s,
+                                         const float* route_w, float swiglu_limit,
+                                         float* out,
+                                         StreamKind stream = StreamKind::Correction) {
+        (void)cache_key;
+        expert_fp4_swiglu(x, M, D, FF, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+                          route_w, swiglu_limit, out, stream);
+    }
+
     virtual void expert_b2_swiglu(const float* x, int M, int D, int FF,
                                   const uint8_t* b2_w1, const uint8_t* b2_w2,
                                   const uint8_t* b2_w3, const float* route_w,

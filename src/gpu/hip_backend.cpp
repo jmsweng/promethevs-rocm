@@ -160,17 +160,15 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
     hip_kernels::upload_b2_gv_lut(&hv41b2::g_subsets.gv[0][0], sizeof(hv41b2::g_subsets.gv));
     hip_kernels::upload_fp_luts(hv41rq::E4M3_TABLE.data(), hv41rq::E8M0_TABLE.data());
 
-    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 4 GiB headroom).
+    // Reserve VRAM budgets dynamically from currently free VRAM (leaving >= 2.5 GiB headroom).
+    // Give b2 the full remaining budget (reclaiming 2 GiB when SCF FP4 is unused!).
     const std::size_t free_b = free_vram_bytes();
-    const std::size_t headroom = std::size_t(4) * 1024 * 1024 * 1024;
+    const std::size_t headroom = std::size_t(2560) * 1024 * 1024;
     if (free_b > headroom + std::size_t(2) * 1024 * 1024 * 1024) {
         const std::size_t usable = free_b - headroom;
         dense_budget_bytes_ = std::min<std::size_t>(std::size_t(12) * 1024 * 1024 * 1024, usable / 2);
         fp4_budget_bytes_ = std::min<std::size_t>(std::size_t(2) * 1024 * 1024 * 1024, usable / 8);
-        const std::size_t rem = (usable > dense_budget_bytes_ + fp4_budget_bytes_)
-                                    ? (usable - dense_budget_bytes_ - fp4_budget_bytes_)
-                                    : 0;
-        b2_budget_bytes_ = rem;
+        b2_budget_bytes_ = (usable > dense_budget_bytes_) ? (usable - dense_budget_bytes_) : 0;
     } else {
         dense_budget_bytes_ = free_b / 3;
         fp4_budget_bytes_ = 0;
@@ -309,7 +307,14 @@ bool HipBackend::get_or_upload_f32(const float* w, int N, int K, void* hip_strea
     return true;
 }
 
-bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
+bool HipBackend::has_fp4_cached(uint64_t cache_key) const {
+    if (cache_key == 0) return false;
+    std::lock_guard<std::mutex> lk(fp4_mu_);
+    return fp4_map_.find(cache_key) != fp4_map_.end();
+}
+
+bool HipBackend::get_or_upload_fp4(uint64_t cache_key,
+                                   const uint8_t* w1_c, const uint8_t* w1_s,
                                    const uint8_t* w2_c, const uint8_t* w2_s,
                                    const uint8_t* w3_c, const uint8_t* w3_s,
                                    std::size_t w1c_b, std::size_t w1s_b,
@@ -322,10 +327,12 @@ bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
     if (total < std::size_t(1024) * 1024 || total > fp4_budget_bytes_) {
         return false;
     }
-    const uint64_t sig = quick_sig(w1_c, w1c_b);
+    const bool explicit_key = (cache_key != 0);
+    const uint64_t key = explicit_key ? cache_key : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w1_c));
+    const uint64_t sig = explicit_key ? cache_key : quick_sig(w1_c, w1c_b);
 
     std::lock_guard<std::mutex> lk(fp4_mu_);
-    auto it = fp4_map_.find(w1_c);
+    auto it = fp4_map_.find(key);
     if (it != fp4_map_.end() && it->second->total_bytes == total && it->second->sig == sig) {
         fp4_lru_.splice(fp4_lru_.begin(), fp4_lru_, it->second);
         const auto* base = static_cast<const uint8_t*>(it->second->d_mem);
@@ -336,6 +343,22 @@ bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
         out_w3c = out_w2s + w2s_b;
         out_w3s = out_w3c + w1c_b;
         return true;
+    }
+    if (!w1_c || !w1_s || !w2_c || !w2_s || !w3_c || !w3_s) {
+        return false;
+    }
+
+    // If b2 cache is using VRAM above (b2_budget - fp4_budget), trim b2 budget once on first FP4 use.
+    {
+        std::lock_guard<std::mutex> blk(b2_mu_);
+        const std::size_t target_b2 = (b2_budget_bytes_ > fp4_budget_bytes_) ? (b2_budget_bytes_ - fp4_budget_bytes_) : b2_budget_bytes_;
+        while (b2_used_bytes_ > target_b2 && !b2_lru_.empty()) {
+            auto& v = b2_lru_.back();
+            if (v.d_mem) (void)hipFree(v.d_mem);
+            b2_used_bytes_ -= v.total_bytes;
+            b2_map_.erase(v.key);
+            b2_lru_.pop_back();
+        }
     }
 
     void* d_mem = nullptr;
@@ -392,8 +415,8 @@ bool HipBackend::get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
         }
     }
 
-    fp4_lru_.push_front(Fp4VramEntry{w1_c, d_mem, total, sig});
-    fp4_map_[w1_c] = fp4_lru_.begin();
+    fp4_lru_.push_front(Fp4VramEntry{key, d_mem, total, sig});
+    fp4_map_[key] = fp4_lru_.begin();
     fp4_used_bytes_ += total;
 
     out_w1c = base;
@@ -918,6 +941,17 @@ void HipBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
                                    const uint8_t* w3_c, const uint8_t* w3_s,
                                    const float* route_w, float swiglu_limit,
                                    float* out, StreamKind stream) {
+    expert_fp4_swiglu_keyed(0, x, M, D, FF, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+                            route_w, swiglu_limit, out, stream);
+}
+
+void HipBackend::expert_fp4_swiglu_keyed(uint64_t cache_key,
+                                         const float* x, int M, int D, int FF,
+                                         const uint8_t* w1_c, const uint8_t* w1_s,
+                                         const uint8_t* w2_c, const uint8_t* w2_s,
+                                         const uint8_t* w3_c, const uint8_t* w3_s,
+                                         const float* route_w, float swiglu_limit,
+                                         float* out, StreamKind stream) {
     const std::size_t si = static_cast<std::size_t>(stream);
     std::lock_guard<std::mutex> lk(scratch_[si].mu);
     const hipStream_t st = as_hip_stream(streams_[si]);
@@ -948,7 +982,7 @@ void HipBackend::expert_fp4_swiglu(const float* x, int M, int D, int FF,
     }
 
     const uint8_t *d_w1c = nullptr, *d_w1s = nullptr, *d_w2c = nullptr, *d_w2s = nullptr, *d_w3c = nullptr, *d_w3s = nullptr;
-    if (!get_or_upload_fp4(w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
+    if (!get_or_upload_fp4(cache_key, w1_c, w1_s, w2_c, w2_s, w3_c, w3_s,
                            w1c_b, w1s_b, w2c_b, w2s_b, streams_[si],
                            d_w1c, d_w1s, d_w2c, d_w2s, d_w3c, d_w3s)) {
         auto* t1c = static_cast<uint8_t*>(scratch_[si].bufs[1].ensure(w1c_b));

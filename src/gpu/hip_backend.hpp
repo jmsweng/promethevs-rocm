@@ -92,6 +92,17 @@ public:
                            float* out,
                            StreamKind stream = StreamKind::Correction) override;
 
+    bool has_fp4_cached(uint64_t cache_key) const override;
+
+    void expert_fp4_swiglu_keyed(uint64_t cache_key,
+                                 const float* x, int M, int D, int FF,
+                                 const uint8_t* w1_c, const uint8_t* w1_s,
+                                 const uint8_t* w2_c, const uint8_t* w2_s,
+                                 const uint8_t* w3_c, const uint8_t* w3_s,
+                                 const float* route_w, float swiglu_limit,
+                                 float* out,
+                                 StreamKind stream = StreamKind::Correction) override;
+
     void expert_b2_swiglu(const float* x, int M, int D, int FF,
                           const uint8_t* b2_w1, const uint8_t* b2_w2,
                           const uint8_t* b2_w3, const float* route_w,
@@ -182,13 +193,14 @@ private:
                            const void*& out_dw, bool& out_is_bf16);
 
     struct Fp4VramEntry {
-        const void* key = nullptr;
+        uint64_t key = 0;
         void* d_mem = nullptr;
         std::size_t total_bytes = 0;
         uint64_t sig = 0;
     };
 
-    bool get_or_upload_fp4(const uint8_t* w1_c, const uint8_t* w1_s,
+    bool get_or_upload_fp4(uint64_t cache_key,
+                           const uint8_t* w1_c, const uint8_t* w1_s,
                            const uint8_t* w2_c, const uint8_t* w2_s,
                            const uint8_t* w3_c, const uint8_t* w3_s,
                            std::size_t w1c_b, std::size_t w1s_b,
@@ -222,9 +234,9 @@ private:
     std::size_t b2_used_bytes_ = 0;
     std::size_t b2_budget_bytes_ = 0;
 
-    std::mutex fp4_mu_;
+    mutable std::mutex fp4_mu_;
     std::list<Fp4VramEntry> fp4_lru_;
-    std::unordered_map<const void*, std::list<Fp4VramEntry>::iterator> fp4_map_;
+    std::unordered_map<uint64_t, std::list<Fp4VramEntry>::iterator> fp4_map_;
     std::size_t fp4_used_bytes_ = 0;
     std::size_t fp4_budget_bytes_ = 0;
 };

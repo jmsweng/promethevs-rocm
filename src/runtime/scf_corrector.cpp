@@ -236,7 +236,7 @@ void ScfCorrector::worker_loop() {
             if (stop_requested_) {
                 return;
             }
-            snap.commit_range(pending_snapshot_, 0, pending_pos_ + 1);
+            std::swap(snap, pending_snapshot_);
             pos = pending_pos_;
             cheap_tok = pending_cheap_tok_;
             cheap_margin = pending_cheap_margin_;

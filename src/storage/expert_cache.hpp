@@ -87,6 +87,7 @@ public:
     size_t resident_count() const;
     size_t used_bytes() const;
     bool is_resident(uint16_t layer, uint16_t expert) const;
+    bool all_resident(uint16_t layer, const std::vector<uint16_t>& experts) const;
 
 private:
     struct Location {
@@ -105,6 +106,8 @@ private:
 
     void maybe_decay_locked();
     void evict_for_locked(size_t needed_bytes);
+    uint8_t* alloc_slot_locked(size_t alloc_bytes);
+    void recycle_slot_locked(uint8_t* ptr, size_t alloc_bytes);
     ExpertEntry* find_substitute_locked(uint16_t layer, uint32_t exclude_key) const;
     bool load_key_as_leader(uint32_t key, const Location& loc,
                             uint32_t initial_pins, ExpertEntry*& out_entry);
@@ -124,6 +127,7 @@ private:
     std::unordered_map<uint32_t, std::shared_ptr<Inflight>> inflight_;
     std::unordered_map<uint32_t, int32_t> gpu_slots_;
     std::unordered_map<uint16_t, uint32_t> layer_sub_counts_;
+    std::vector<std::pair<size_t, uint8_t*>> free_slots_;
 
     std::atomic<bool> warm_cancel_flag_{false};
     std::thread warm_thread_;

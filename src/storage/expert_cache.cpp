@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace promethevs::storage {
 
@@ -34,7 +37,49 @@ ExpertCache::~ExpertCache() {
         }
     }
     entries_.clear();
+    for (auto& [sz, ptr] : free_slots_) {
+        (void)sz;
+        std::free(ptr);
+    }
+    free_slots_.clear();
     used_bytes_ = 0;
+}
+
+uint8_t* ExpertCache::alloc_slot_locked(size_t alloc_bytes) {
+    for (std::size_t i = 0; i < free_slots_.size(); ++i) {
+        if (free_slots_[i].first == alloc_bytes) {
+            uint8_t* ptr = free_slots_[i].second;
+            free_slots_[i] = free_slots_.back();
+            free_slots_.pop_back();
+            return ptr;
+        }
+    }
+    auto* ptr = static_cast<uint8_t*>(std::aligned_alloc(UringReader::kAlign, alloc_bytes));
+#ifdef __linux__
+    if (ptr && alloc_bytes >= (2u << 20)) {
+        (void)::madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+    }
+#endif
+    return ptr;
+}
+
+void ExpertCache::recycle_slot_locked(uint8_t* ptr, size_t alloc_bytes) {
+    if (!ptr) return;
+    if (free_slots_.size() < 64) {
+        free_slots_.emplace_back(alloc_bytes, ptr);
+    } else {
+        std::free(ptr);
+    }
+}
+
+bool ExpertCache::all_resident(uint16_t layer, const std::vector<uint16_t>& experts) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint16_t eid : experts) {
+        if (entries_.find(make_key(layer, eid)) == entries_.end()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ExpertCache::register_location(uint16_t layer, uint16_t expert,
@@ -76,9 +121,10 @@ void ExpertCache::evict_for_locked(size_t needed_bytes) {
 
         auto it = entries_.find(victim_key);
         if (it != entries_.end()) {
-            used_bytes_ -= it->second->bytes;
+            const size_t ev_bytes = it->second->bytes;
+            used_bytes_ -= ev_bytes;
             if (it->second->data != nullptr) {
-                std::free(it->second->data);
+                recycle_slot_locked(it->second->data, align_up_4k(ev_bytes));
             }
             entries_.erase(it);
             ++stats_.evictions;
@@ -103,11 +149,11 @@ bool ExpertCache::load_key_as_leader(uint32_t key, const Location& loc,
                                      uint32_t initial_pins, ExpertEntry*& out_entry) {
     auto inf = std::make_shared<Inflight>();
     inflight_[key] = inf;
+    const size_t alloc_bytes = align_up_4k(loc.bytes);
+    uint8_t* buf = alloc_slot_locked(alloc_bytes);
 
     mu_.unlock();
 
-    const size_t alloc_bytes = align_up_4k(loc.bytes);
-    auto* buf = static_cast<uint8_t*>(std::aligned_alloc(UringReader::kAlign, alloc_bytes));
     bool ok = false;
     if (buf != nullptr && reader_ != nullptr) {
         ReadOp op{loc.fd, loc.offset, buf, loc.bytes, -1};
@@ -145,7 +191,7 @@ bool ExpertCache::load_key_as_leader(uint32_t key, const Location& loc,
     }
 
     if (buf != nullptr) {
-        std::free(buf);
+        recycle_slot_locked(buf, alloc_bytes);
     }
     inf->ok = false;
     inf->done = true;
@@ -249,7 +295,7 @@ void ExpertCache::prefetch_batch(uint16_t layer, const std::vector<uint16_t>& ex
             auto lit = locations_.find(key);
             if (lit == locations_.end()) continue;
             const size_t alloc_bytes = align_up_4k(lit->second.bytes);
-            auto* buf = static_cast<uint8_t*>(std::aligned_alloc(UringReader::kAlign, alloc_bytes));
+            uint8_t* buf = alloc_slot_locked(alloc_bytes);
             if (!buf) continue;
             auto inf = std::make_shared<Inflight>();
             inflight_[key] = inf;

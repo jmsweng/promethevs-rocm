@@ -2,6 +2,9 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -1307,6 +1310,62 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
     double ms_engram = 0, ms_hc = 0, ms_attn = 0, ms_gate = 0, ms_io = 0, ms_exp = 0, ms_shared = 0, ms_head = 0;
     int active_kv_src = -1;
 
+#ifdef __linux__
+    // Upfront asynchronous NVMe readahead for ALL Engram layers before Layer 0 starts!
+    if (engram_meta_.loaded && !engrams_.empty()) {
+        const int max_n = static_cast<int>(engram_meta_.max_ngram_size);
+        const int32_t pad_c = static_cast<int32_t>(engram_meta_.pad_compressed_id);
+        const int n_heads = static_cast<int>(engram_meta_.n_heads);
+        const int hd = cfg_.engram_head_dim;
+        const int kb = hd / 32;
+        for (const auto& eng : engrams_) {
+            if (!eng.table_q_ptr || eng.primes.empty()) continue;
+            for (int t = 0; t < seqlen; ++t) {
+                const int pos = start_pos + t;
+                uint64_t rolling = 0;
+                for (int shift = 0; shift < max_n; ++shift) {
+                    const int p = pos - shift;
+                    int32_t ctok = pad_c;
+                    if (p >= 0) {
+                        int32_t raw_tok = cfg_.engram_pad_token_id;
+                        if (p >= start_pos && (p - start_pos) < seqlen) {
+                            raw_tok = token_ids[p - start_pos];
+                        } else if (p < static_cast<int>(state.engram_token_history.size())) {
+                            raw_tok = state.engram_token_history[static_cast<std::size_t>(p)];
+                        }
+                        if (raw_tok >= 0 && static_cast<uint32_t>(raw_tok) < engram_meta_.vocab_size) {
+                            ctok = engram_meta_.token_map[static_cast<std::size_t>(raw_tok)];
+                        }
+                    }
+                    const int64_t prod = static_cast<int64_t>(ctok) *
+                                         static_cast<int64_t>(eng.hash_multipliers[static_cast<std::size_t>(shift)]);
+                    if (shift == 0) {
+                        rolling = static_cast<uint64_t>(prod);
+                    } else {
+                        rolling ^= static_cast<uint64_t>(prod);
+                        const int ng_idx = shift - 1;
+                        for (int hh = 0; hh < n_heads; ++hh) {
+                            const int col = ng_idx * n_heads + hh;
+                            const int64_t prime = eng.primes[static_cast<std::size_t>(col)];
+                            const int64_t off = eng.offsets[static_cast<std::size_t>(col)];
+                            const int64_t rem = ((static_cast<int64_t>(rolling) % prime) + prime) % prime;
+                            const int64_t row = rem + off;
+                            const uintptr_t qa = reinterpret_cast<uintptr_t>(eng.table_q_ptr + static_cast<std::size_t>(row) * hd);
+                            const uintptr_t qp = qa & ~uintptr_t(4095);
+                            (void)::madvise(reinterpret_cast<void*>(qp), static_cast<std::size_t>((qa - qp) + hd), MADV_WILLNEED);
+                            if (eng.table_s_u8_ptr) {
+                                const uintptr_t sa = reinterpret_cast<uintptr_t>(eng.table_s_u8_ptr + static_cast<std::size_t>(row) * kb);
+                                const uintptr_t sp = sa & ~uintptr_t(4095);
+                                (void)::madvise(reinterpret_cast<void*>(sp), static_cast<std::size_t>((sa - sp) + kb), MADV_WILLNEED);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const auto tl0 = clk::now();
         auto eng_it = engram_layer_map_.find(l);
@@ -1652,9 +1711,13 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
             }
             const auto tio0 = clk::now();
-            auto pref_fut = std::async(std::launch::async, [this, l, &prefetch_eids]() {
-                cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
-            });
+            const bool need_prefetch = !cache_->all_resident(static_cast<uint16_t>(l), prefetch_eids);
+            std::future<void> pref_fut;
+            if (need_prefetch) {
+                pref_fut = std::async(std::launch::async, [this, l, &prefetch_eids]() {
+                    cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
+                });
+            }
 
             // Run fused GPU-resident shared_experts concurrently while NVMe reads are in flight!
             if (!lw.shared_w1.w_q.empty() && !lw.shared_w2.w_q.empty() && !lw.shared_w3.w_q.empty()) {
@@ -1669,7 +1732,9 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 ms_shared += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
             }
 
-            pref_fut.get();
+            if (need_prefetch) {
+                pref_fut.get();
+            }
             const auto tio1 = clk::now();
             ms_io += std::chrono::duration<double, std::milli>(tio1 - tio0).count();
 
@@ -1737,71 +1802,103 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 cache_->release(ht.entry);
             }
         } else if (mode == ExecMode::Exact && cache_ != nullptr && plane_store_ != nullptr && !exp_groups.empty()) {
-            // Parallel SCF exact path: batch-prefetch b2, then read & restore all active plpk experts in parallel.
-            std::vector<uint16_t> prefetch_eids;
-            prefetch_eids.reserve(exp_groups.size());
-            for (const auto& kv : exp_groups) {
-                prefetch_eids.push_back(static_cast<uint16_t>(kv.first));
-            }
-            cache_->prefetch_batch(static_cast<uint16_t>(l), prefetch_eids);
-
+            // Parallel SCF exact path: skip plv1 read+restore for experts already cached in GPU FP4 VRAM!
             struct ExactTask {
                 int eid = 0;
+                uint64_t fp4_key = 0;
                 const std::vector<TokAssign>* grp = nullptr;
                 const storage::ExpertEntry* entry = nullptr;
                 std::vector<uint8_t> c1, s1, c2, s2, c3, s3;
+                bool vram_hit = false;
                 bool ok = false;
             };
             std::vector<ExactTask> etasks;
             etasks.reserve(exp_groups.size());
+            std::vector<uint16_t> miss_eids;
+            miss_eids.reserve(exp_groups.size());
             for (const auto& kv : exp_groups) {
                 ExactTask et;
                 et.eid = kv.first;
+                et.fp4_key = 0x8000000000000000ULL |
+                             (static_cast<uint64_t>(static_cast<uint32_t>(l)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(et.eid));
                 et.grp = &kv.second;
-                int min_rank = K_act;
-                for (const auto& ta : kv.second) {
-                    if (ta.rank < min_rank) min_rank = ta.rank;
+                if (backend_->has_fp4_cached(et.fp4_key)) {
+                    et.vram_hit = true;
+                    et.ok = true;
+                } else {
+                    miss_eids.push_back(static_cast<uint16_t>(et.eid));
                 }
-                auto acq = cache_->acquire(static_cast<uint16_t>(l),
-                                           static_cast<uint16_t>(et.eid),
-                                           min_rank, /*allow_substitute=*/false);
-                et.entry = acq.entry;
                 etasks.push_back(std::move(et));
             }
 
-            const uint32_t uD = static_cast<uint32_t>(D);
-            const uint32_t uFF = static_cast<uint32_t>(FF);
-            const int n_et = static_cast<int>(etasks.size());
+            // Overlap GPU shared_experts with b2 prefetch + plv1 restore for any FP4 VRAM misses!
+            std::future<void> restore_fut;
+            if (!miss_eids.empty()) {
+                restore_fut = std::async(std::launch::async, [&, l]() {
+                    cache_->prefetch_batch(static_cast<uint16_t>(l), miss_eids);
+                    for (auto& et : etasks) {
+                        if (et.vram_hit) continue;
+                        int min_rank = K_act;
+                        for (const auto& ta : *et.grp) {
+                            if (ta.rank < min_rank) min_rank = ta.rank;
+                        }
+                        auto acq = cache_->acquire(static_cast<uint16_t>(l),
+                                                   static_cast<uint16_t>(et.eid),
+                                                   min_rank, /*allow_substitute=*/false);
+                        et.entry = acq.entry;
+                    }
+                    const uint32_t uD = static_cast<uint32_t>(D);
+                    const uint32_t uFF = static_cast<uint32_t>(FF);
+                    const int n_et = static_cast<int>(etasks.size());
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if (n_et > 1)
 #endif
-            for (int ti = 0; ti < n_et; ++ti) {
-                auto& et = etasks[static_cast<std::size_t>(ti)];
-                if (!et.entry || !et.entry->data || !et.entry->is_b2) continue;
-                const uint32_t key = storage::make_key(static_cast<uint16_t>(l), static_cast<uint16_t>(et.eid));
-                auto pit = plane_store_->index.find(key);
-                if (pit == plane_store_->index.end()) continue;
-                const auto& loc = pit->second;
-                const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
-                std::vector<uint8_t> pl_buf(total);
-                if (!pl_disk::pread_all(plane_store_->fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
-                    continue;
-                }
-                et.c1.resize(static_cast<std::size_t>(uFF) * (uD / 2));
-                et.s1.resize(static_cast<std::size_t>(uFF) * (uD / 32));
-                et.c2.resize(static_cast<std::size_t>(uD) * (uFF / 2));
-                et.s2.resize(static_cast<std::size_t>(uD) * (uFF / 32));
-                et.c3.resize(static_cast<std::size_t>(uFF) * (uD / 2));
-                et.s3.resize(static_cast<std::size_t>(uFF) * (uD / 32));
-                const uint8_t* b2_rec = et.entry->data;
-                const uint8_t* b2secs[3] = {b2_rec, b2_rec + b2_w1_bytes_, b2_rec + b2_w1_bytes_ + b2_w2_bytes_};
-                const uint8_t* plsecs[3] = {pl_buf.data(), pl_buf.data() + loc.w1_bytes, pl_buf.data() + loc.w1_bytes + loc.w2_bytes};
-                const uint32_t Ns[3] = {uFF, uD, uFF};
-                const uint32_t Ks[3] = {uD, uFF, uD};
-                uint8_t* codes[3] = {et.c1.data(), et.c2.data(), et.c3.data()};
-                uint8_t* scales[3] = {et.s1.data(), et.s2.data(), et.s3.data()};
-                et.ok = (hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 1, false,
-                                                &plane_store_->cb, plane_store_->tables.get()) == 0);
+                    for (int ti = 0; ti < n_et; ++ti) {
+                        auto& et = etasks[static_cast<std::size_t>(ti)];
+                        if (et.vram_hit || !et.entry || !et.entry->data || !et.entry->is_b2) continue;
+                        const uint32_t key = storage::make_key(static_cast<uint16_t>(l), static_cast<uint16_t>(et.eid));
+                        auto pit = plane_store_->index.find(key);
+                        if (pit == plane_store_->index.end()) continue;
+                        const auto& loc = pit->second;
+                        const std::size_t total = static_cast<std::size_t>(loc.w1_bytes + loc.w2_bytes + loc.w3_bytes);
+                        std::vector<uint8_t> pl_buf(total);
+                        if (!pl_disk::pread_all(plane_store_->fd, pl_buf.data(), total, static_cast<off_t>(loc.offset))) {
+                            continue;
+                        }
+                        et.c1.resize(static_cast<std::size_t>(uFF) * (uD / 2));
+                        et.s1.resize(static_cast<std::size_t>(uFF) * (uD / 32));
+                        et.c2.resize(static_cast<std::size_t>(uD) * (uFF / 2));
+                        et.s2.resize(static_cast<std::size_t>(uD) * (uFF / 32));
+                        et.c3.resize(static_cast<std::size_t>(uFF) * (uD / 2));
+                        et.s3.resize(static_cast<std::size_t>(uFF) * (uD / 32));
+                        const uint8_t* b2_rec = et.entry->data;
+                        const uint8_t* b2secs[3] = {b2_rec, b2_rec + b2_w1_bytes_, b2_rec + b2_w1_bytes_ + b2_w2_bytes_};
+                        const uint8_t* plsecs[3] = {pl_buf.data(), pl_buf.data() + loc.w1_bytes, pl_buf.data() + loc.w1_bytes + loc.w2_bytes};
+                        const uint32_t Ns[3] = {uFF, uD, uFF};
+                        const uint32_t Ks[3] = {uD, uFF, uD};
+                        uint8_t* codes[3] = {et.c1.data(), et.c2.data(), et.c3.data()};
+                        uint8_t* scales[3] = {et.s1.data(), et.s2.data(), et.s3.data()};
+                        et.ok = (hv41pl::restore_expert(b2secs, plsecs, Ns, Ks, codes, scales, 1, false,
+                                                        &plane_store_->cb, plane_store_->tables.get()) == 0);
+                    }
+                });
+            }
+
+            if (!lw.shared_w1.w_q.empty() && !lw.shared_w2.w_q.empty() && !lw.shared_w3.w_q.empty()) {
+                const auto ts0 = clk::now();
+                shared_out.resize(static_cast<std::size_t>(seqlen) * D);
+                backend_->shared_expert_fp8_swiglu(norm_buf.data(), seqlen, D, FF,
+                                                   lw.shared_w1.w_q.data(), lw.shared_w1.w_s.data(),
+                                                   lw.shared_w2.w_q.data(), lw.shared_w2.w_s.data(),
+                                                   lw.shared_w3.w_q.data(), lw.shared_w3.w_s.data(),
+                                                   cfg_.swiglu_limit, shared_out.data(), stream);
+                shared_done = true;
+                ms_shared += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+            }
+
+            if (restore_fut.valid()) {
+                restore_fut.get();
             }
 
             std::vector<float> batch_x, batch_rw, batch_out;
@@ -1818,11 +1915,15 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                                     static_cast<std::size_t>(D) * sizeof(float));
                         batch_rw[static_cast<std::size_t>(i)] = grp[static_cast<std::size_t>(i)].rw;
                     }
-                    backend_->expert_fp4_swiglu(batch_x.data(), M_e, D, FF,
-                                                et.c1.data(), et.s1.data(),
-                                                et.c2.data(), et.s2.data(),
-                                                et.c3.data(), et.s3.data(),
-                                                batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
+                    backend_->expert_fp4_swiglu_keyed(
+                        et.fp4_key, batch_x.data(), M_e, D, FF,
+                        et.vram_hit ? nullptr : et.c1.data(),
+                        et.vram_hit ? nullptr : et.s1.data(),
+                        et.vram_hit ? nullptr : et.c2.data(),
+                        et.vram_hit ? nullptr : et.s2.data(),
+                        et.vram_hit ? nullptr : et.c3.data(),
+                        et.vram_hit ? nullptr : et.s3.data(),
+                        batch_rw.data(), cfg_.swiglu_limit, batch_out.data(), stream);
                     for (int i = 0; i < M_e; ++i) {
                         float* ot = sub_out.data() + static_cast<std::size_t>(grp[static_cast<std::size_t>(i)].tok) * D;
                         const float* bi = batch_out.data() + static_cast<std::size_t>(i) * D;
