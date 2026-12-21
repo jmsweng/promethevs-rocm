@@ -79,6 +79,27 @@ public:
                            const uint8_t* wob_q, const float* wob_s,
                            float* out, StreamKind stream = StreamKind::Lane0) override;
 
+    bool attn_qkv_rope_1214_fp8(const float* h_in, const float* attn_norm,
+                                const uint8_t* wqa_q, const float* wqa_s, int q_lora_rank,
+                                const float* q_norm,
+                                const uint8_t* wqb_q, const float* wqb_s, int H, int HD,
+                                const uint8_t* wkv_q, const float* wkv_s,
+                                const float* kv_norm,
+                                const float* cos_tbl, const float* sin_tbl, int RD,
+                                int M, int D, float eps,
+                                float* out_kv_new, float* out_norm_opt,
+                                StreamKind stream = StreamKind::Lane0) override;
+
+    bool sparse_attn_rope_out_proj_1214_fp8(const float* kv, const float* attn_sink,
+                                            const int32_t* topk_idxs,
+                                            int M, int H, int HD, int S, int topk,
+                                            float softmax_scale,
+                                            const float* cos_tbl, const float* sin_tbl, int RD,
+                                            int G, int out_g, int in_g, int D,
+                                            const uint8_t* woa_q, const float* woa_s,
+                                            const uint8_t* wob_q, const float* wob_s,
+                                            float* out, StreamKind stream = StreamKind::Lane0) override;
+
     bool linear_fp8_wmma(const uint8_t* a_q, const float* a_s,
                          const uint8_t* w_q, const float* w_s,
                          int M, int N, int K, float* out,
@@ -156,7 +177,8 @@ private:
 
     struct StreamScratch {
         std::mutex mu;
-        std::array<ScratchBuf, 10> bufs{};
+        std::array<ScratchBuf, 14> bufs{};
+        ScratchBuf q_resident{};
         PinnedBuf pinned_h2d{};
         PinnedBuf pinned_d2h{};
     };

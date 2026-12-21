@@ -1407,45 +1407,58 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
         const auto ta1 = clk::now();
         ms_hc += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
 
-        backend_->rmsnorm(h_in.data(), lw.attn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
-
-        run_linear(lw.wq_a, norm_buf.data(), seqlen, q_a.data(), stream);
-        backend_->rmsnorm(q_a.data(), lw.q_norm.data(), seqlen, cfg_.q_lora_rank, cfg_.norm_eps, q_a.data(), stream);
-        run_linear(lw.wq_b, q_a.data(), seqlen, q.data(), stream);
-
         const int cr = (l < static_cast<int>(cfg_.compress_ratios.size())) ? cfg_.compress_ratios[l] : 0;
         const float* cos_tbl = (cr > 0) ? comp_rope_cos_.data() : rope_cos_.data();
         const float* sin_tbl = (cr > 0) ? comp_rope_sin_.data() : rope_sin_.data();
+        const float* cos_pos = cos_tbl + static_cast<std::size_t>(start_pos) * half_rd;
+        const float* sin_pos = sin_tbl + static_cast<std::size_t>(start_pos) * half_rd;
 
-        if (cfg_.v41_1214_exact) {
-            apply_rope_interleaved_tail(q.data(),
-                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        seqlen, H, RD, HD, false);
+        const bool need_comp_norm = (cfg_.v41_1214_exact && cr > 0 && lw.has_compressor && !lw.comp_proj.empty());
+        bool q_on_gpu = false;
+        if (cfg_.v41_1214_exact && !lw.wq_a.w_q.empty() && !lw.wq_b.w_q.empty() &&
+            !lw.wkv.w_q.empty() && !lw.wo_a.w_q.empty() && !lw.wo_b.w_q.empty()) {
+            q_on_gpu = backend_->attn_qkv_rope_1214_fp8(
+                h_in.data(), lw.attn_norm.data(),
+                lw.wq_a.w_q.data(), lw.wq_a.w_s.data(), cfg_.q_lora_rank,
+                lw.q_norm.data(),
+                lw.wq_b.w_q.data(), lw.wq_b.w_s.data(), H, HD,
+                lw.wkv.w_q.data(), lw.wkv.w_s.data(),
+                lw.kv_norm.empty() ? nullptr : lw.kv_norm.data(),
+                cos_pos, sin_pos, RD,
+                seqlen, D, cfg_.norm_eps,
+                kv_new.data(), need_comp_norm ? norm_buf.data() : nullptr, stream);
+        }
+
+        if (q_on_gpu) {
+            for (int t = 0; t < seqlen; ++t) {
+                const int slot = (start_pos + t) % cfg_.window_size;
+                std::memcpy(lk.window_kv.data() + static_cast<std::size_t>(slot) * HD,
+                            kv_new.data() + static_cast<std::size_t>(t) * HD,
+                            static_cast<std::size_t>(HD) * sizeof(float));
+            }
         } else {
-            backend_->yarn_rope(q.data(),
-                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                1, seqlen, H, RD, HD, false, stream);
-        }
+            backend_->rmsnorm(h_in.data(), lw.attn_norm.data(), seqlen, D, cfg_.norm_eps, norm_buf.data(), stream);
 
-        run_linear(lw.wkv, norm_buf.data(), seqlen, kv_new.data(), stream);
-        if (!lw.kv_norm.empty()) {
-            backend_->rmsnorm(kv_new.data(), lw.kv_norm.data(), seqlen, HD, cfg_.norm_eps, kv_new.data(), stream);
-        }
-        if (cfg_.v41_1214_exact) {
-            apply_rope_interleaved_tail(kv_new.data(),
-                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        seqlen, 1, RD, HD, false);
-        } else {
-            backend_->yarn_rope(kv_new.data(),
-                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                1, seqlen, 1, RD, HD, false, stream);
-        }
+            run_linear(lw.wq_a, norm_buf.data(), seqlen, q_a.data(), stream);
+            backend_->rmsnorm(q_a.data(), lw.q_norm.data(), seqlen, cfg_.q_lora_rank, cfg_.norm_eps, q_a.data(), stream);
+            run_linear(lw.wq_b, q_a.data(), seqlen, q.data(), stream);
 
-        {
+            if (cfg_.v41_1214_exact) {
+                apply_rope_interleaved_tail(q.data(), cos_pos, sin_pos, seqlen, H, RD, HD, false);
+            } else {
+                backend_->yarn_rope(q.data(), cos_pos, sin_pos, 1, seqlen, H, RD, HD, false, stream);
+            }
+
+            run_linear(lw.wkv, norm_buf.data(), seqlen, kv_new.data(), stream);
+            if (!lw.kv_norm.empty()) {
+                backend_->rmsnorm(kv_new.data(), lw.kv_norm.data(), seqlen, HD, cfg_.norm_eps, kv_new.data(), stream);
+            }
+            if (cfg_.v41_1214_exact) {
+                apply_rope_interleaved_tail(kv_new.data(), cos_pos, sin_pos, seqlen, 1, RD, HD, false);
+            } else {
+                backend_->yarn_rope(kv_new.data(), cos_pos, sin_pos, 1, seqlen, 1, RD, HD, false, stream);
+            }
+
             std::vector<uint8_t> kv_q(static_cast<std::size_t>(seqlen) * HD);
             std::vector<float> kv_s(static_cast<std::size_t>(seqlen) * (HD / 32));
             backend_->act_quant_fp8(kv_new.data(), seqlen, HD, kv_q.data(), kv_s.data());
@@ -1561,6 +1574,10 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 }
             }
 
+            bool out_done = false;
+            const int G = cfg_.o_groups;
+            const int in_g = (cfg_.n_heads / G) * cfg_.head_dim;
+            const int out_g = lw.wo_a.N / G;
             if (compress_len > 0 && active_kv_src >= 0) {
                 const auto& src_lk = state.layers[static_cast<std::size_t>(active_kv_src)];
                 const int S_total = S_win + compress_len;
@@ -1570,15 +1587,48 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 std::memcpy(kv_cat.data() + static_cast<std::size_t>(S_win) * HD,
                             src_lk.comp_kv.data(),
                             static_cast<std::size_t>(compress_len) * HD * sizeof(float));
-                backend_->sparse_attn(q.data(), kv_cat.data(),
-                                      lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
-                                      topk_idxs.data(), 1, seqlen, H, HD, S_total, total_topk,
-                                      softmax_scale, attn_out.data(), stream);
+                if (q_on_gpu) {
+                    out_done = backend_->sparse_attn_rope_out_proj_1214_fp8(
+                        kv_cat.data(), lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                        topk_idxs.data(), seqlen, H, HD, S_total, total_topk, softmax_scale,
+                        cos_pos, sin_pos, RD, G, out_g, in_g, D,
+                        lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                        lw.wo_b.w_q.data(), lw.wo_b.w_s.data(), sub_out.data(), stream);
+                }
+                if (!out_done) {
+                    backend_->sparse_attn(q.data(), kv_cat.data(),
+                                          lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                          topk_idxs.data(), 1, seqlen, H, HD, S_total, total_topk,
+                                          softmax_scale, attn_out.data(), stream);
+                }
             } else {
-                backend_->sparse_attn(q.data(), lk.window_kv.data(),
-                                      lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
-                                      topk_idxs.data(), 1, seqlen, H, HD, S_win, total_topk,
-                                      softmax_scale, attn_out.data(), stream);
+                if (q_on_gpu) {
+                    out_done = backend_->sparse_attn_rope_out_proj_1214_fp8(
+                        lk.window_kv.data(), lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                        topk_idxs.data(), seqlen, H, HD, S_win, total_topk, softmax_scale,
+                        cos_pos, sin_pos, RD, G, out_g, in_g, D,
+                        lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                        lw.wo_b.w_q.data(), lw.wo_b.w_s.data(), sub_out.data(), stream);
+                }
+                if (!out_done) {
+                    backend_->sparse_attn(q.data(), lk.window_kv.data(),
+                                          lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                          topk_idxs.data(), 1, seqlen, H, HD, S_win, total_topk,
+                                          softmax_scale, attn_out.data(), stream);
+                }
+            }
+            if (!out_done) {
+                apply_rope_interleaved_tail(attn_out.data(), cos_pos, sin_pos, seqlen, H, RD, HD, true);
+                if (!lw.wo_a.w_q.empty() && !lw.wo_b.w_q.empty()) {
+                    backend_->attn_out_proj_fp8(attn_out.data(), seqlen, G, out_g, in_g, D,
+                                                lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                                                lw.wo_b.w_q.data(), lw.wo_b.w_s.data(),
+                                                sub_out.data(), stream);
+                } else {
+                    o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
+                    run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
+                    run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+                }
             }
         } else {
             if (cr > 0) {
@@ -1619,36 +1669,39 @@ void DeepSeekV41Model::forward_tokens(ForwardState& state,
                 }
             }
 
-            backend_->sparse_attn(q.data(), lk.window_kv.data(),
-                                  lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
-                                  topk_idxs.data(), 1, seqlen, H, HD, S_win, topk,
-                                  softmax_scale, attn_out.data(), stream);
-        }
-
-        if (cfg_.v41_1214_exact) {
-            apply_rope_interleaved_tail(attn_out.data(),
-                                        cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                        seqlen, H, RD, HD, true);
-        } else {
-            backend_->yarn_rope(attn_out.data(),
-                                cos_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                sin_tbl + static_cast<std::size_t>(start_pos) * half_rd,
-                                1, seqlen, H, RD, HD, true, stream);
-        }
-
-        if (!lw.wo_a.w_q.empty() && !lw.wo_b.w_q.empty()) {
+            bool out_done = false;
             const int G = cfg_.o_groups;
             const int in_g = (cfg_.n_heads / G) * cfg_.head_dim;
             const int out_g = lw.wo_a.N / G;
-            backend_->attn_out_proj_fp8(attn_out.data(), seqlen, G, out_g, in_g, D,
-                                        lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
-                                        lw.wo_b.w_q.data(), lw.wo_b.w_s.data(),
-                                        sub_out.data(), stream);
-        } else {
-            o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
-            run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
-            run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+            if (q_on_gpu) {
+                out_done = backend_->sparse_attn_rope_out_proj_1214_fp8(
+                    lk.window_kv.data(), lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                    topk_idxs.data(), seqlen, H, HD, S_win, topk, softmax_scale,
+                    cos_pos, sin_pos, RD, G, out_g, in_g, D,
+                    lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                    lw.wo_b.w_q.data(), lw.wo_b.w_s.data(), sub_out.data(), stream);
+            }
+            if (!out_done) {
+                backend_->sparse_attn(q.data(), lk.window_kv.data(),
+                                      lw.attn_sink.empty() ? nullptr : lw.attn_sink.data(),
+                                      topk_idxs.data(), 1, seqlen, H, HD, S_win, topk,
+                                      softmax_scale, attn_out.data(), stream);
+                if (cfg_.v41_1214_exact) {
+                    apply_rope_interleaved_tail(attn_out.data(), cos_pos, sin_pos, seqlen, H, RD, HD, true);
+                } else {
+                    backend_->yarn_rope(attn_out.data(), cos_pos, sin_pos, 1, seqlen, H, RD, HD, true, stream);
+                }
+                if (!lw.wo_a.w_q.empty() && !lw.wo_b.w_q.empty()) {
+                    backend_->attn_out_proj_fp8(attn_out.data(), seqlen, G, out_g, in_g, D,
+                                                lw.wo_a.w_q.data(), lw.wo_a.w_s.data(),
+                                                lw.wo_b.w_q.data(), lw.wo_b.w_s.data(),
+                                                sub_out.data(), stream);
+                } else {
+                    o_lora.resize(static_cast<std::size_t>(seqlen) * static_cast<std::size_t>(lw.wo_a.N));
+                    run_grouped_wo_a(lw.wo_a, attn_out.data(), seqlen, o_lora.data(), stream);
+                    run_linear(lw.wo_b, o_lora.data(), seqlen, sub_out.data(), stream);
+                }
+            }
         }
 
         std::vector<float> attn_pre_saved;

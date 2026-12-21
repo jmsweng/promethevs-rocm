@@ -22,6 +22,9 @@ namespace hip_kernels {
 void upload_b2_gv_lut(const int16_t* gv_host, std::size_t bytes);
 void upload_fp_luts(const float* e4m3_host, const float* e8m0_host);
 void launch_swiglu_vec(const float* gate, const float* up, int N, float limit, float* out, hipStream_t stream);
+void launch_rope_interleaved_tail(float* x, const float* freqs_cos, const float* freqs_sin,
+                                  int S, int H, int rd, int stride_d, bool inverse, hipStream_t stream);
+void launch_act_quant_dequant_fp8_inplace(float* x, int M, int K, hipStream_t stream);
 void launch_gate_up_swiglu_fp8_m1(const uint8_t* a_q, const float* a_s,
                                   const uint8_t* w1_q, const float* w1_s,
                                   const uint8_t* w3_q, const float* w3_s,
@@ -179,6 +182,7 @@ HipBackend::HipBackend(int device_id) : device_id_(device_id) {
 HipBackend::~HipBackend() {
     for (auto& sc : scratch_) {
         for (auto& b : sc.bufs) b.release();
+        sc.q_resident.release();
         sc.pinned_h2d.release();
         sc.pinned_d2h.release();
     }
@@ -1366,6 +1370,232 @@ void HipBackend::attn_out_proj_fp8(const float* attn_out, int M, int G, int out_
         HIP_CHECK(hipMemcpyAsync(out, d_out, out_bytes, hipMemcpyDeviceToHost, st));
         HIP_CHECK(hipStreamSynchronize(st));
     }
+}
+
+bool HipBackend::attn_qkv_rope_1214_fp8(const float* h_in, const float* attn_norm,
+                                        const uint8_t* wqa_q, const float* wqa_s, int q_lora_rank,
+                                        const float* q_norm,
+                                        const uint8_t* wqb_q, const float* wqb_s, int H, int HD,
+                                        const uint8_t* wkv_q, const float* wkv_s,
+                                        const float* kv_norm,
+                                        const float* cos_tbl, const float* sin_tbl, int RD,
+                                        int M, int D, float eps,
+                                        float* out_kv_new, float* out_norm_opt,
+                                        StreamKind stream) {
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const std::size_t h_bytes = static_cast<std::size_t>(M) * D * sizeof(float);
+    const std::size_t qa_bytes = static_cast<std::size_t>(M) * q_lora_rank * sizeof(float);
+    const std::size_t q_bytes = static_cast<std::size_t>(M) * H * HD * sizeof(float);
+    const std::size_t kv_bytes = static_cast<std::size_t>(M) * HD * sizeof(float);
+    const std::size_t rope_bytes = static_cast<std::size_t>(M) * (RD / 2) * sizeof(float);
+
+    auto* d_h = static_cast<float*>(scratch_[si].bufs[0].ensure(h_bytes));
+    auto* d_norm = static_cast<float*>(scratch_[si].bufs[1].ensure(h_bytes));
+    auto* d_nw = static_cast<float*>(scratch_[si].bufs[2].ensure(
+        static_cast<std::size_t>(std::max({D, q_lora_rank, HD})) * sizeof(float)));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[3].ensure(
+        static_cast<std::size_t>(M) * std::max(D, q_lora_rank)));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[4].ensure(
+        static_cast<std::size_t>(M) * (std::max(D, q_lora_rank) / 32) * sizeof(float)));
+    auto* d_qa = static_cast<float*>(scratch_[si].bufs[5].ensure(qa_bytes));
+    auto* d_kv = static_cast<float*>(scratch_[si].bufs[6].ensure(kv_bytes));
+    auto* d_cos = static_cast<float*>(scratch_[si].bufs[7].ensure(rope_bytes));
+    auto* d_sin = static_cast<float*>(scratch_[si].bufs[8].ensure(rope_bytes));
+    auto* d_q = static_cast<float*>(scratch_[si].q_resident.ensure(q_bytes));
+
+    auto copy_h2d = [&](void* dst, const void* src, std::size_t nb) {
+        if (nb >= 32768) {
+            if (void* p = scratch_[si].pinned_h2d.ensure(nb)) {
+                std::memcpy(p, src, nb);
+                HIP_CHECK(hipMemcpyAsync(dst, p, nb, hipMemcpyHostToDevice, st));
+                return;
+            }
+        }
+        HIP_CHECK(hipMemcpyAsync(dst, src, nb, hipMemcpyHostToDevice, st));
+    };
+
+    auto run_fp8 = [&](const uint8_t* aq, const float* as, const uint8_t* wq, const float* ws,
+                       int N_w, int K_w, float* d_dst) {
+        const std::size_t kb = static_cast<std::size_t>(K_w) / 32;
+        const std::size_t nb = (static_cast<std::size_t>(N_w) + 31) / 32;
+        const std::size_t wq_b = static_cast<std::size_t>(N_w) * K_w;
+        const std::size_t ws_b = nb * kb * sizeof(float);
+        const uint8_t* d_wq = nullptr;
+        const float* d_ws = nullptr;
+        if (!get_or_upload_dense(wq, wq_b, ws, ws_b, streams_[si], d_wq, d_ws)) {
+            auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[9].ensure(wq_b));
+            auto* tws = static_cast<float*>(scratch_[si].bufs[10].ensure(ws_b));
+            HIP_CHECK(hipMemcpyAsync(twq, wq, wq_b, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tws, ws, ws_b, hipMemcpyHostToDevice, st));
+            d_wq = twq; d_ws = tws;
+        }
+        hip_kernels::launch_linear_fp8(aq, as, d_wq, d_ws, M, N_w, K_w, d_dst, st);
+    };
+
+    // 1. Upload h_in, attn_norm, cos, sin
+    copy_h2d(d_h, h_in, h_bytes);
+    HIP_CHECK(hipMemcpyAsync(d_nw, attn_norm, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_cos, cos_tbl, rope_bytes, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_sin, sin_tbl, rope_bytes, hipMemcpyHostToDevice, st));
+
+    // 2. rmsnorm(h_in -> d_norm) + quantize d_norm ONCE for wq_a AND wkv!
+    hip_kernels::launch_rmsnorm(d_h, d_nw, M, D, eps, d_norm, st);
+    if (out_norm_opt) {
+        if (h_bytes >= 32768) {
+            if (void* p = scratch_[si].pinned_d2h.ensure(h_bytes)) {
+                HIP_CHECK(hipMemcpyAsync(p, d_norm, h_bytes, hipMemcpyDeviceToHost, st));
+            }
+        } else {
+            HIP_CHECK(hipMemcpyAsync(out_norm_opt, d_norm, h_bytes, hipMemcpyDeviceToHost, st));
+        }
+    }
+    hip_kernels::launch_act_quant_fp8(d_norm, M, D, d_aq, d_as, st);
+
+    // 3. wkv(d_norm -> d_kv) + kv_norm + RoPE + FP8 quant/dequant in-place on GPU!
+    run_fp8(d_aq, d_as, wkv_q, wkv_s, HD, D, d_kv);
+    if (kv_norm) {
+        auto* d_kvnw = static_cast<float*>(scratch_[si].bufs[11].ensure(static_cast<std::size_t>(HD) * sizeof(float)));
+        HIP_CHECK(hipMemcpyAsync(d_kvnw, kv_norm, static_cast<std::size_t>(HD) * sizeof(float), hipMemcpyHostToDevice, st));
+        hip_kernels::launch_rmsnorm(d_kv, d_kvnw, M, HD, eps, d_kv, st);
+    }
+    hip_kernels::launch_rope_interleaved_tail(d_kv, d_cos, d_sin, M, 1, RD, HD, false, st);
+    hip_kernels::launch_act_quant_dequant_fp8_inplace(d_kv, M, HD, st);
+
+    // 4. wq_a(d_norm -> d_qa) + q_norm + wq_b -> d_q (stays resident on GPU!) + RoPE!
+    run_fp8(d_aq, d_as, wqa_q, wqa_s, q_lora_rank, D, d_qa);
+    auto* d_qnw = static_cast<float*>(scratch_[si].bufs[12].ensure(static_cast<std::size_t>(q_lora_rank) * sizeof(float)));
+    HIP_CHECK(hipMemcpyAsync(d_qnw, q_norm, static_cast<std::size_t>(q_lora_rank) * sizeof(float), hipMemcpyHostToDevice, st));
+    hip_kernels::launch_rmsnorm(d_qa, d_qnw, M, q_lora_rank, eps, d_qa, st);
+    hip_kernels::launch_act_quant_fp8(d_qa, M, q_lora_rank, d_aq, d_as, st);
+    run_fp8(d_aq, d_as, wqb_q, wqb_s, H * HD, q_lora_rank, d_q);
+    hip_kernels::launch_rope_interleaved_tail(d_q, d_cos, d_sin, M, H, RD, HD, false, st);
+
+    // 5. Copy back ONLY kv_new (2 KB for M=1!) and optional norm_buf (for compressor layers).
+    HIP_CHECK(hipMemcpyAsync(out_kv_new, d_kv, kv_bytes, hipMemcpyDeviceToHost, st));
+    HIP_CHECK(hipStreamSynchronize(st));
+    if (out_norm_opt && h_bytes >= 32768 && scratch_[si].pinned_d2h.ptr) {
+        std::memcpy(out_norm_opt, scratch_[si].pinned_d2h.ptr, h_bytes);
+    }
+    return true;
+}
+
+bool HipBackend::sparse_attn_rope_out_proj_1214_fp8(const float* kv, const float* attn_sink,
+                                                    const int32_t* topk_idxs,
+                                                    int M, int H, int HD, int S, int topk,
+                                                    float softmax_scale,
+                                                    const float* cos_tbl, const float* sin_tbl, int RD,
+                                                    int G, int out_g, int in_g, int D,
+                                                    const uint8_t* woa_q, const float* woa_s,
+                                                    const uint8_t* wob_q, const float* wob_s,
+                                                    float* out, StreamKind stream) {
+    const std::size_t si = static_cast<std::size_t>(stream);
+    std::lock_guard<std::mutex> lk(scratch_[si].mu);
+    const hipStream_t st = as_hip_stream(streams_[si]);
+
+    const int total_in = G * in_g;
+    const int total_lora = G * out_g;
+    const std::size_t kv_bytes = static_cast<std::size_t>(S) * HD * sizeof(float);
+    const std::size_t idx_bytes = static_cast<std::size_t>(M) * topk * sizeof(int32_t);
+    const std::size_t attn_bytes = static_cast<std::size_t>(M) * H * HD * sizeof(float);
+    const std::size_t rope_bytes = static_cast<std::size_t>(M) * (RD / 2) * sizeof(float);
+    const std::size_t lora_bytes = static_cast<std::size_t>(M) * total_lora * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(M) * D * sizeof(float);
+
+    auto* d_q = static_cast<float*>(scratch_[si].q_resident.ptr);
+    if (!d_q) return false;
+
+    auto* d_kv = static_cast<float*>(scratch_[si].bufs[0].ensure(kv_bytes));
+    auto* d_idx = static_cast<int32_t*>(scratch_[si].bufs[1].ensure(idx_bytes));
+    auto* d_sink = attn_sink ? static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(H) * sizeof(float))) : nullptr;
+    auto* d_attn = static_cast<float*>(scratch_[si].bufs[3].ensure(attn_bytes));
+    auto* d_cos = static_cast<float*>(scratch_[si].bufs[4].ensure(rope_bytes));
+    auto* d_sin = static_cast<float*>(scratch_[si].bufs[5].ensure(rope_bytes));
+    auto* d_aq = static_cast<uint8_t*>(scratch_[si].bufs[6].ensure(
+        static_cast<std::size_t>(M) * std::max(total_in, total_lora)));
+    auto* d_as = static_cast<float*>(scratch_[si].bufs[7].ensure(
+        static_cast<std::size_t>(M) * (std::max(total_in, total_lora) / 32) * sizeof(float)));
+    auto* d_lora = static_cast<float*>(scratch_[si].bufs[8].ensure(lora_bytes));
+    auto* d_out = static_cast<float*>(scratch_[si].bufs[9].ensure(out_bytes));
+
+    if (kv_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_h2d.ensure(kv_bytes)) {
+            std::memcpy(p, kv, kv_bytes);
+            HIP_CHECK(hipMemcpyAsync(d_kv, p, kv_bytes, hipMemcpyHostToDevice, st));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(d_kv, kv, kv_bytes, hipMemcpyHostToDevice, st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(d_kv, kv, kv_bytes, hipMemcpyHostToDevice, st));
+    }
+    HIP_CHECK(hipMemcpyAsync(d_idx, topk_idxs, idx_bytes, hipMemcpyHostToDevice, st));
+    if (attn_sink) {
+        HIP_CHECK(hipMemcpyAsync(d_sink, attn_sink, static_cast<std::size_t>(H) * sizeof(float), hipMemcpyHostToDevice, st));
+    }
+    HIP_CHECK(hipMemcpyAsync(d_cos, cos_tbl, rope_bytes, hipMemcpyHostToDevice, st));
+    HIP_CHECK(hipMemcpyAsync(d_sin, sin_tbl, rope_bytes, hipMemcpyHostToDevice, st));
+
+    // 1. sparse_attn (using GPU-resident d_q!) -> d_attn
+    hip_kernels::launch_sparse_attn(d_q, d_kv, d_sink, d_idx, 1, M, H, HD, S, topk, softmax_scale, d_attn, st);
+
+    // 2. Inverse interleaved-tail RoPE on d_attn in-place on GPU!
+    hip_kernels::launch_rope_interleaved_tail(d_attn, d_cos, d_sin, M, H, RD, HD, true, st);
+
+    // 3. grouped_wo_a_fp8(d_attn -> d_lora)
+    hip_kernels::launch_act_quant_fp8(d_attn, M, total_in, d_aq, d_as, st);
+    {
+        const std::size_t kb_g = static_cast<std::size_t>(in_g) / 32;
+        const std::size_t nb_g = (static_cast<std::size_t>(out_g) + 31) / 32;
+        const std::size_t woa_qb = static_cast<std::size_t>(total_lora) * in_g;
+        const std::size_t woa_sb = static_cast<std::size_t>(G) * nb_g * kb_g * sizeof(float);
+        const uint8_t* d_woaq = nullptr;
+        const float* d_woas = nullptr;
+        if (!get_or_upload_dense(woa_q, woa_qb, woa_s, woa_sb, streams_[si], d_woaq, d_woas)) {
+            auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[10].ensure(woa_qb));
+            auto* tws = static_cast<float*>(scratch_[si].bufs[11].ensure(woa_sb));
+            HIP_CHECK(hipMemcpyAsync(twq, woa_q, woa_qb, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tws, woa_s, woa_sb, hipMemcpyHostToDevice, st));
+            d_woaq = twq; d_woas = tws;
+        }
+        hip_kernels::launch_grouped_wo_a_fp8(d_aq, d_as, d_woaq, d_woas, M, G, out_g, in_g, d_lora, st);
+    }
+
+    // 4. wo_b(d_lora -> d_out)
+    hip_kernels::launch_act_quant_fp8(d_lora, M, total_lora, d_aq, d_as, st);
+    {
+        const std::size_t kb_b = static_cast<std::size_t>(total_lora) / 32;
+        const std::size_t nb_b = (static_cast<std::size_t>(D) + 31) / 32;
+        const std::size_t wob_qb = static_cast<std::size_t>(D) * total_lora;
+        const std::size_t wob_sb = nb_b * kb_b * sizeof(float);
+        const uint8_t* d_wobq = nullptr;
+        const float* d_wobs = nullptr;
+        if (!get_or_upload_dense(wob_q, wob_qb, wob_s, wob_sb, streams_[si], d_wobq, d_wobs)) {
+            auto* twq = static_cast<uint8_t*>(scratch_[si].bufs[12].ensure(wob_qb));
+            auto* tws = static_cast<float*>(scratch_[si].bufs[13].ensure(wob_sb));
+            HIP_CHECK(hipMemcpyAsync(twq, wob_q, wob_qb, hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(tws, wob_s, wob_sb, hipMemcpyHostToDevice, st));
+            d_wobq = twq; d_wobs = tws;
+        }
+        hip_kernels::launch_linear_fp8(d_aq, d_as, d_wobq, d_wobs, M, D, total_lora, d_out, st);
+    }
+
+    // 5. Copy back ONLY sub_out (20 KB for M=1)!
+    if (out_bytes >= 32768) {
+        if (void* p = scratch_[si].pinned_d2h.ensure(out_bytes)) {
+            HIP_CHECK(hipMemcpyAsync(p, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::memcpy(out, p, out_bytes);
+        } else {
+            HIP_CHECK(hipMemcpyAsync(out, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+        }
+    } else {
+        HIP_CHECK(hipMemcpyAsync(out, d_out, out_bytes, hipMemcpyDeviceToHost, st));
+        HIP_CHECK(hipStreamSynchronize(st));
+    }
+    return true;
 }
 
 void HipBackend::sparse_attn(const float* q, const float* kv, const float* attn_sink,

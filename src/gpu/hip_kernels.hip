@@ -1678,6 +1678,63 @@ __global__ void swiglu_vec_kernel(const float* __restrict__ gate,
     out[i] = (g * sig) * u;
 }
 
+__global__ void rope_interleaved_tail_kernel(float* __restrict__ x,
+                                             const float* __restrict__ freqs_cos,
+                                             const float* __restrict__ freqs_sin,
+                                             int S, int H, int rd, int stride_d, bool inverse) {
+    const int half = rd >> 1;
+    const int tail_off = stride_d - rd;
+    const int h = blockIdx.x;
+    const int s = blockIdx.y;
+    const int i = threadIdx.x;
+    if (s >= S || h >= H || i >= half) return;
+
+    const float c = freqs_cos[static_cast<std::size_t>(s) * half + i];
+    const float sv = inverse ? -freqs_sin[static_cast<std::size_t>(s) * half + i]
+                             : freqs_sin[static_cast<std::size_t>(s) * half + i];
+    float* xh = x + (static_cast<std::size_t>(s) * H + h) * stride_d + tail_off;
+    const float x0 = xh[2 * i];
+    const float x1 = xh[2 * i + 1];
+    xh[2 * i] = x0 * c - x1 * sv;
+    xh[2 * i + 1] = x0 * sv + x1 * c;
+}
+
+__global__ void act_quant_dequant_fp8_inplace_kernel(float* __restrict__ x, int M, int K) {
+    const int kb_cnt = K >> 5;
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || b >= kb_cnt) return;
+
+    const int tid = threadIdx.x;
+    float* blk = x + static_cast<std::size_t>(m) * K + b * 32;
+    const float val = blk[tid];
+    float amax = fabsf(val);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down(amax, offset, 32);
+        amax = (other > amax) ? other : amax;
+    }
+    amax = __shfl(amax, 0, 32);
+    amax = (amax > 1e-4f) ? amax : 1e-4f;
+
+    const uint8_t sb = pow2_ceil_ue8m0_dev(amax, 1.0f / 448.0f);
+    const float s = e8m0_decode_dev(sb);
+    const uint8_t q = e4m3_encode_dev(val / s);
+    blk[tid] = e4m3_decode_dev(q) * s;
+}
+
+void launch_rope_interleaved_tail(float* x, const float* freqs_cos, const float* freqs_sin,
+                                  int S, int H, int rd, int stride_d, bool inverse, hipStream_t stream) {
+    const int half = rd / 2;
+    hipLaunchKernelGGL(rope_interleaved_tail_kernel, dim3(H, S), dim3(half), 0, stream,
+                       x, freqs_cos, freqs_sin, S, H, rd, stride_d, inverse);
+    HIP_CHECK(hipGetLastError());
+}
+
+void launch_act_quant_dequant_fp8_inplace(float* x, int M, int K, hipStream_t stream) {
+    hipLaunchKernelGGL(act_quant_dequant_fp8_inplace_kernel, dim3(K / 32, M), dim3(32), 0, stream, x, M, K);
+    HIP_CHECK(hipGetLastError());
+}
+
 void launch_swiglu_vec(const float* gate, const float* up, int N, float limit, float* out, hipStream_t stream) {
     const int threads = 256;
     const int blocks = (N + threads - 1) / threads;
