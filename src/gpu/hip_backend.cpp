@@ -22,6 +22,14 @@ namespace hip_kernels {
 void upload_b2_gv_lut(const int16_t* gv_host, std::size_t bytes);
 void upload_fp_luts(const float* e4m3_host, const float* e8m0_host);
 void launch_swiglu_vec(const float* gate, const float* up, int N, float limit, float* out, hipStream_t stream);
+void launch_gate_up_swiglu_fp8_m1(const uint8_t* a_q, const float* a_s,
+                                  const uint8_t* w1_q, const float* w1_s,
+                                  const uint8_t* w3_q, const float* w3_s,
+                                  int N, int K, float limit, float* out, hipStream_t stream);
+void launch_expert_b2_swiglu_batched_m1(const float* x,
+                                        const void* descs_dev, int n_tasks,
+                                        int D, int FF, float swiglu_limit,
+                                        float* hidden_all, float* out, hipStream_t stream);
 void launch_act_quant_fp8(const float* x, int M, int K, uint8_t* q_out, float* s_out, hipStream_t stream);
 void launch_fp4_act_quant_inplace(float* x, int M, int K, int block_size, bool e4m3_scale, hipStream_t stream);
 void launch_linear_fp8(const uint8_t* a_q, const float* a_s, const uint8_t* w_q, const float* w_s,
@@ -1029,19 +1037,8 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
 
     const std::size_t out_bytes = static_cast<std::size_t>(M_tot) * D * sizeof(float);
     auto* d_out_accum = static_cast<float*>(scratch_[si].bufs[3].ensure(out_bytes));
-    HIP_CHECK(hipMemsetAsync(d_out_accum, 0, out_bytes, st));
-
-    int max_me = 1;
-    for (int t = 0; t < n_tasks; ++t) {
-        if (tasks[t].M_e > max_me) max_me = tasks[t].M_e;
-    }
-    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(max_me) * D * sizeof(float)));
-    auto* d_rw = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(max_me) * sizeof(float)));
-    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(max_me) * FF * sizeof(float)));
-    auto* d_toks = static_cast<int*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(max_me) * sizeof(int)));
 
     const std::size_t b2_total = s1 + s2 + s1;
-    // Reserve up to 8 pinned slots (~92 MiB) so cold b2 uploads in a layer never mid-batch sync!
     const int max_ring_slots = std::min(n_tasks, 8);
     const std::size_t copy_si = static_cast<std::size_t>(StreamKind::Copy);
     std::unique_lock<std::mutex> plk(scratch_[copy_si].mu);
@@ -1052,6 +1049,73 @@ void HipBackend::expert_b2_swiglu_batch(const B2ExpertTask* tasks, int n_tasks,
     if (!ring_base) {
         plk.unlock();
     }
+
+    // Fast path for M_tot == 1: 1 x upload, 1 descriptor upload, 2 kernel launches total!
+    bool all_m1 = (M_tot == 1 && n_tasks <= 32);
+    if (all_m1) {
+        for (int t = 0; t < n_tasks; ++t) {
+            if (tasks[t].M_e != 1 || tasks[t].tok_ids[0] != 0) {
+                all_m1 = false;
+                break;
+            }
+        }
+    }
+    if (all_m1) {
+        struct B2BatchedM1DescHost {
+            const uint8_t* b2_w1;
+            const uint8_t* b2_w2;
+            const uint8_t* b2_w3;
+            float route_w;
+        };
+        std::vector<B2BatchedM1DescHost> h_descs;
+        h_descs.reserve(static_cast<std::size_t>(n_tasks));
+        int ring_used = 0;
+        bool all_cached_in_vram = true;
+        for (int t = 0; t < n_tasks; ++t) {
+            const auto& tk = tasks[t];
+            const uint8_t* d_w1 = nullptr;
+            const uint8_t* d_w2 = nullptr;
+            const uint8_t* d_w3 = nullptr;
+            uint8_t* pslot = nullptr;
+            if (ring_base) {
+                if (ring_used == max_ring_slots) {
+                    HIP_CHECK(hipStreamSynchronize(st));
+                    ring_used = 0;
+                }
+                pslot = ring_base + static_cast<std::size_t>(ring_used++) * b2_total;
+            }
+            if (!get_or_upload_b2(tk.b2_w1, tk.b2_w2, tk.b2_w3, s1, s2, streams_[si], d_w1, d_w2, d_w3, pslot)) {
+                all_cached_in_vram = false;
+                break;
+            }
+            h_descs.push_back(B2BatchedM1DescHost{d_w1, d_w2, d_w3, tk.route_w[0]});
+        }
+        if (all_cached_in_vram && !h_descs.empty()) {
+            auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(D) * sizeof(float)));
+            auto* d_hidden_all = static_cast<float*>(scratch_[si].bufs[2].ensure(
+                static_cast<std::size_t>(n_tasks) * FF * sizeof(float)));
+            const std::size_t desc_bytes = h_descs.size() * sizeof(B2BatchedM1DescHost);
+            auto* d_descs = scratch_[si].bufs[7].ensure(desc_bytes);
+            HIP_CHECK(hipMemcpyAsync(d_x, tasks[0].x, static_cast<std::size_t>(D) * sizeof(float), hipMemcpyHostToDevice, st));
+            HIP_CHECK(hipMemcpyAsync(d_descs, h_descs.data(), desc_bytes, hipMemcpyHostToDevice, st));
+            hip_kernels::launch_expert_b2_swiglu_batched_m1(
+                d_x, d_descs, static_cast<int>(h_descs.size()), D, FF, swiglu_limit, d_hidden_all, d_out_accum, st);
+            HIP_CHECK(hipMemcpyAsync(out_accum, d_out_accum, out_bytes, hipMemcpyDeviceToHost, st));
+            HIP_CHECK(hipStreamSynchronize(st));
+            return;
+        }
+    }
+
+    HIP_CHECK(hipMemsetAsync(d_out_accum, 0, out_bytes, st));
+
+    int max_me = 1;
+    for (int t = 0; t < n_tasks; ++t) {
+        if (tasks[t].M_e > max_me) max_me = tasks[t].M_e;
+    }
+    auto* d_x = static_cast<float*>(scratch_[si].bufs[0].ensure(static_cast<std::size_t>(max_me) * D * sizeof(float)));
+    auto* d_rw = static_cast<float*>(scratch_[si].bufs[1].ensure(static_cast<std::size_t>(max_me) * sizeof(float)));
+    auto* d_hidden = static_cast<float*>(scratch_[si].bufs[2].ensure(static_cast<std::size_t>(max_me) * FF * sizeof(float)));
+    auto* d_toks = static_cast<int*>(scratch_[si].bufs[7].ensure(static_cast<std::size_t>(max_me) * sizeof(int)));
 
     int ring_used = 0;
     for (int t = 0; t < n_tasks; ++t) {
@@ -1144,11 +1208,28 @@ void HipBackend::shared_expert_fp8_swiglu(const float* x, int M, int D, int FF,
         hip_kernels::launch_linear_fp8(d_aq, d_as, d_wq, d_ws, M, N_w, K_w, d_dst, st);
     };
 
-    run_w(w1_q, w1_s, FF, D, nb_ff, kb_d, d_gate);
-    run_w(w3_q, w3_s, FF, D, nb_ff, kb_d, d_up);
-
-    // 2. SwiGLU in-place on GPU (d_gate = silu(d_gate) * d_up)
-    hip_kernels::launch_swiglu_vec(d_gate, d_up, M * FF, swiglu_limit, d_gate, st);
+    if (M == 1) {
+        const std::size_t wq_b = static_cast<std::size_t>(FF) * D;
+        const std::size_t ws_b = nb_ff * kb_d * sizeof(float);
+        const uint8_t* d_w1q = nullptr;
+        const float* d_w1s = nullptr;
+        const uint8_t* d_w3q = nullptr;
+        const float* d_w3s = nullptr;
+        const bool ok1 = get_or_upload_dense(w1_q, wq_b, w1_s, ws_b, streams_[si], d_w1q, d_w1s);
+        const bool ok3 = get_or_upload_dense(w3_q, wq_b, w3_s, ws_b, streams_[si], d_w3q, d_w3s);
+        if (ok1 && ok3) {
+            hip_kernels::launch_gate_up_swiglu_fp8_m1(
+                d_aq, d_as, d_w1q, d_w1s, d_w3q, d_w3s, FF, D, swiglu_limit, d_gate, st);
+        } else {
+            run_w(w1_q, w1_s, FF, D, nb_ff, kb_d, d_gate);
+            run_w(w3_q, w3_s, FF, D, nb_ff, kb_d, d_up);
+            hip_kernels::launch_swiglu_vec(d_gate, d_up, M * FF, swiglu_limit, d_gate, st);
+        }
+    } else {
+        run_w(w1_q, w1_s, FF, D, nb_ff, kb_d, d_gate);
+        run_w(w3_q, w3_s, FF, D, nb_ff, kb_d, d_up);
+        hip_kernels::launch_swiglu_vec(d_gate, d_up, M * FF, swiglu_limit, d_gate, st);
+    }
 
     // 3. Quantize hidden & run w2 on GPU
     hip_kernels::launch_act_quant_fp8(d_gate, M, FF, d_aq, d_as, st);

@@ -80,6 +80,19 @@ __device__ __forceinline__ float e4m3_decode_dev(uint8_t b) {
     return (u & 0x80u) ? -mag : mag;
 }
 
+using f32x2_vec = float __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float2 e4m3x2_decode_dev(uint32_t packed32, int hi_half) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const f32x2_vec v = __builtin_amdgcn_cvt_pk_f32_fp8(packed32, hi_half != 0);
+    return make_float2(v[0], v[1]);
+#else
+    const uint32_t p = hi_half ? (packed32 >> 16) : (packed32 & 0xFFFFu);
+    return make_float2(e4m3_decode_dev(static_cast<uint8_t>(p & 0xFFu)),
+                       e4m3_decode_dev(static_cast<uint8_t>(p >> 8)));
+#endif
+}
+
 __device__ __forceinline__ uint8_t e4m3_encode_dev(float v) {
     if (isnan(v)) return 0x7Fu;
     const uint8_t sign = signbit(v) ? 0x80u : 0x00u;
